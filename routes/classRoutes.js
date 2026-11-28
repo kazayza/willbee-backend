@@ -25,6 +25,9 @@ router.get('/unassigned', classController.getUnassignedChildren);
 // بحث الأطفال بالاسم أو الهاتف داخل فرع (مع أماكن التسكين الحالية)
 router.get('/search-children', classController.searchChildrenForClasses);
 
+// سجل فصول طفل واحد (كل حركاته بتواريخها)
+router.get('/child-history/:childId', classController.getChildClassHistory);
+
 // جلب أطفال فصل معين (المسكنين حالياً) 🆕
 router.get('/:classId/children', classController.getClassChildren);
 

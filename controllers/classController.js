@@ -396,6 +396,51 @@ const searchChildrenForClasses = async (req, res) => {
 };
 
 // ================================================================
+// 4ج. سجل فصول طفل واحد: كل حركاته من فصل إلى فصل بتواريخها
+// ================================================================
+const getChildClassHistory = async (req, res) => {
+    const { childId } = req.params;
+
+    if (!childId || isNaN(childId)) {
+        return res.status(400).json({
+            success: false,
+            message: 'رقم الطفل مطلوب ويجب أن يكون رقم صحيح'
+        });
+    }
+
+    try {
+        const request = new sql.Request();
+        request.input('childId', sql.Int, parseInt(childId));
+
+        const result = await request.query(`
+            SELECT H.RecordID, H.Class_ID, CL.ClassName, CL.BranchID,
+                   B.branchName AS BranchName, H.ActivityKind,
+                   H.JoinDate, H.LeaveDate, S.Sessions AS SessionName
+            FROM tbl_ChildClassHistory H
+            INNER JOIN tbl_Classroom CL ON CL.Class_ID = H.Class_ID
+            LEFT JOIN tbl_Branch B ON B.IDbranch = CL.BranchID
+            LEFT JOIN tbl_Sessions S ON S.IDSession = H.SessionID
+            WHERE H.Child_ID = @childId
+            ORDER BY H.JoinDate DESC, H.RecordID DESC
+        `);
+
+        res.status(200).json({
+            success: true,
+            count: result.recordset.length,
+            data: result.recordset
+        });
+
+    } catch (err) {
+        console.error('getChildClassHistory Error:', err);
+        res.status(500).json({
+            success: false,
+            message: 'خطأ في جلب سجل فصول الطفل',
+            error: err.message
+        });
+    }
+};
+
+// ================================================================
 // 5. جلب الأطفال غير المسكنين
 // ================================================================
 const getUnassignedChildren = async (req, res) => {
@@ -1529,6 +1574,7 @@ module.exports = {
     removeTeacherFromClass,
     getUnassignedChildren,
     searchChildrenForClasses,
+    getChildClassHistory,
     addClass,
     updateClass,
     getClassById,
