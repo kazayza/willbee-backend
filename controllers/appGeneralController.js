@@ -56,7 +56,6 @@ const getEshrafTypes = (req, res) => {
         // 🟢 الإضافات
         { id: 'مكافاه', name: 'مكافاه', type: 'addition', factor: 1 },
         { id: 'بدل', name: 'بدل (انتقال/وجبة)', type: 'addition', factor: 1 },
-        { id: 'حافز', name: 'حافز إضافي', type: 'addition', factor: 1 },
         { id: 'اضافى', name: 'عمل إضافي (Overtime)', type: 'addition', factor: 1 }
     ];
     res.status(200).json(types);
