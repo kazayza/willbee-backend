@@ -1,0 +1,166 @@
+diff --git a/controllers/salaryController.js b/controllers/salaryController.js
+index 2f955b0..0311ca6 100644
+--- a/controllers/salaryController.js
++++ b/controllers/salaryController.js
+@@ -9,6 +9,8 @@ const { sql } = require('../config/db');
+ const fetchPayroll = async (req, res) => {
+     const { month, year, branchId, workerTypeId, empId, user } = req.body;
+     const currentUser = user || 'System';
++    // إعادة الحساب الصريحة فقط (من نقطة /recalculate) تتجاوز قراءة المسودة
++    const forceRecalculate = req.body.forceRecalculate === true;
+ 
+     if (!month || !year) {
+         return res.status(400).json({ message: 'الشهر والسنة مطلوبين' });
+@@ -95,7 +97,89 @@ const fetchPayroll = async (req, res) => {
+             });
+         }
+ 
+-        // ======== ثانياً: حساب من tbl_eshraf ========
++        // ======== ثانياً: مسودة محفوظة؟ اقرأها كما هي دون إعادة حساب ========
++        // فتح الشاشة قراءة فقط: التعديلات اليدوية على المسودة تبقى محفوظة،
++        // وإعادة البناء من الإشراف لا تحدث إلا بطلب صريح عبر /recalculate
++        if (!forceRecalculate) {
++            const draftHeadReq = new sql.Request();
++            draftHeadReq.input('month', sql.Int, parseInt(month));
++            draftHeadReq.input('year', sql.Int, parseInt(year));
++
++            const draftHead = await draftHeadReq.query(`
++                SELECT ID FROM tbl_expenses
++                WHERE Kind = N'مرتبات'
++                  AND MONTH(expenseDate) = @month
++                  AND YEAR(expenseDate) = @year
++                  AND salaryDone = 0
++            `);
++
++            if (draftHead.recordset.length > 0) {
++                const draftId = draftHead.recordset[0].ID;
++
++                const savedReq = new sql.Request();
++                savedReq.input('expenseId', sql.Int, draftId);
++
++                let savedQuery = `
++                    SELECT
++                        e.ID as EmpID,
++                        e.empName,
++                        e.mobile1,
++                        e.job,
++                        e.BranchID,
++                        e.EmpType as workerTypeId,
++                        b.branchName,
++                        d.salary as BaseSalary,
++                        d.extraTime,
++                        d.badal,
++                        d.Reward,
++                        d.penalty,
++                        d.busSub,
++                        d.qstSolfa,
++                        d.Solfa,
++                        d.[absence's _Day] as AbsenceDays,
++                        d.absence as absenceAmount,
++                        d.expenseAmount as netForDB,
++                        d.Notes
++                    FROM tbl_ExpensesDetalis d
++                    INNER JOIN tbl_empolyee e ON d.empolyee_ID = e.ID
++                    LEFT JOIN tbl_Branch b ON e.BranchID = b.IDbranch
++                    WHERE d.IDExpense = @expenseId
++                `;
++
++                if (branchId) {
++                    savedReq.input('branchId', sql.Int, parseInt(branchId));
++                    savedQuery += ' AND e.BranchID = @branchId';
++                }
++                if (workerTypeId) {
++                    savedReq.input('workerTypeId', sql.Int, parseInt(workerTypeId));
++                    savedQuery += ' AND e.EmpType = @workerTypeId';
++                }
++                if (empId) {
++                    savedReq.input('empId', sql.Int, parseInt(empId));
++                    savedQuery += ' AND e.ID = @empId';
++                }
++
++                savedQuery += ' ORDER BY e.empName ASC';
++                const savedResult = await savedReq.query(savedQuery);
++
++                const savedData = savedResult.recordset.map(emp => {
++                    const totalAdd = (emp.BaseSalary || 0) + (emp.extraTime || 0) + (emp.badal || 0) + (emp.Reward || 0);
++                    const totalSub = (emp.penalty || 0) + (emp.busSub || 0) + (emp.absenceAmount || 0) + (emp.qstSolfa || 0);
++                    return {
++                        ...emp,
++                        netForEmployee: parseFloat((totalAdd - totalSub).toFixed(2))
++                    };
++                });
++
++                return res.status(200).json({
++                    status: 'draft',
++                    expenseId: draftId,
++                    data: savedData
++                });
++            }
++        }
++
++        // ======== ثالثاً: حساب من tbl_eshraf ========
+         const calcReq = new sql.Request();
+         calcReq.input('month', sql.Int, parseInt(month));
+         calcReq.input('year', sql.Int, parseInt(year));
+@@ -205,6 +289,17 @@ const fetchPayroll = async (req, res) => {
+         await transaction.begin();
+ 
+         try {
++            // قفل تطبيقي على مستوى الشهر: يمنع فتحين متزامنين لأول مرة من
++            // إنشاء مسودتين، فالثاني ينتظر ثم يرى مسودة الأول داخل المعاملة
++            const lockReq = new sql.Request(transaction);
++            lockReq.input('lockName', sql.NVarChar, `payroll-${parseInt(year)}-${parseInt(month)}`);
++            const lockResult = await lockReq.query(
++                `EXEC sp_getapplock @Resource = @lockName, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 15000`
++            );
++            if (lockResult.returnValue !== undefined && lockResult.returnValue < 0) {
++                throw new Error('تعذر الحصول على قفل حساب المرتبات، حاول مرة أخرى');
++            }
++
+             // هل فيه مسودة قديمة (salaryDone = 0)؟
+             const draftCheck = new sql.Request(transaction);
+             draftCheck.input('month', sql.Int, parseInt(month));
+@@ -308,6 +403,17 @@ const headResult = await insReq.query(`
+     }
+ };
+ 
++// =========================================================================
++// 1-ب. إعادة الحساب الصريحة - recalculatePayroll
++//    يعيد بناء مسودة الشهر من الإشراف ويمحو التعديلات اليدوية، ولا يعمل
++//    إلا بطلب مقصود من زر «إعادة الحساب» في التطبيق بعد تأكيد المستخدم.
++//    الشهر المعتمد يرجع أرشيفًا كما هو ولا يُعاد حسابه أبدًا.
++// =========================================================================
++const recalculatePayroll = async (req, res) => {
++    req.body = { ...req.body, forceRecalculate: true };
++    return fetchPayroll(req, res);
++};
++
+ // =========================================================================
+ // 2. تحديث المسودة بعد التعديل اليدوي - updateDraft
+ // =========================================================================
+@@ -658,9 +764,10 @@ const queryPayroll = async (req, res) => {
+     }
+ };
+ 
+-module.exports = { 
+-    fetchPayroll, 
+-    updateDraft, 
++module.exports = {
++    fetchPayroll,
++    recalculatePayroll,
++    updateDraft,
+     approvePayroll, 
+     fetchPayrollRange,
+     queryPayroll,
+diff --git a/routes/salaryRoutes.js b/routes/salaryRoutes.js
+index e5b03bb..9e55ff7 100644
+--- a/routes/salaryRoutes.js
++++ b/routes/salaryRoutes.js
+@@ -5,6 +5,7 @@ const controller = require('../controllers/salaryController');
+ // ✅ 1. جلب الرواتب (ذكي: أرشيف أو حساب جديد + حفظ تلقائي)
+ // GET /api/salaries/fetch?month=1&year=2025&branchId=1&workerTypeId=2
+ router.post('/fetch', controller.fetchPayroll);
++router.post('/recalculate', controller.recalculatePayroll);
+ router.get('/range', controller.fetchPayrollRange);
+ router.get('/query', controller.queryPayroll);
+ 
