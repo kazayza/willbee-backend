@@ -1248,6 +1248,22 @@ const deleteClass = async (req, res) => {
             });
         }
 
+        // حماية (المرحلة 1): منع حذف فصل فيه أطفال مسكنون حالياً
+        // حتى لا يبقى أطفال بسجلات مفتوحة داخل فصل مخفي
+        const openCheck = await request.query(`
+            SELECT COUNT(*) AS OpenCount
+            FROM tbl_ChildClassHistory
+            WHERE Class_ID = @id AND LeaveDate IS NULL
+        `);
+        const openCount = openCheck.recordset[0].OpenCount;
+        if (openCount > 0) {
+            return res.status(409).json({
+                success: false,
+                message: `لا يمكن حذف فصل "${checkExist.recordset[0].ClassName}" لأن فيه ${openCount} طفل مسكن حالياً. أفرغ الفصل أولاً ثم أعد المحاولة`,
+                openCount: openCount
+            });
+        }
+
         await request.query(`
             UPDATE tbl_Classroom
             SET IsActive = 0,
