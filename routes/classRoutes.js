@@ -9,6 +9,8 @@ router.get('/dashboard', classController.getClassesDashboard);
 
 // جلب قائمة أنواع الأنشطة (دراسة + أنشطة) 🆕
 router.get('/activities', classController.getClassActivities);
+router.get('/levels', classController.getClassLevels);
+router.post('/levels', classController.addClassLevel);
 
 // أرشيف الفصول الشامل 🆕
 router.get('/archive', classController.getClassesArchive);

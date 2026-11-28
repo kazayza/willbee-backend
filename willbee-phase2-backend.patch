@@ -1,0 +1,202 @@
+diff --git a/controllers/classController.js b/controllers/classController.js
+index 128f460..bd8f9f3 100644
+--- a/controllers/classController.js
++++ b/controllers/classController.js
+@@ -44,7 +44,7 @@ const getClassesDashboard = async (req, res) => {
+                 C.Notes,
+                 C.IsActive,
+                 
+-                (SELECT COUNT(*) 
++                (SELECT COUNT(DISTINCT H.Child_ID) 
+                  FROM tbl_ChildClassHistory H 
+                  WHERE H.Class_ID = C.Class_ID AND H.LeaveDate IS NULL) AS CurrentStudentCount,
+ 
+@@ -104,6 +104,8 @@ const assignStudent = async (req, res) => {
+         request.input('childId', sql.Int, parseInt(childId));
+         request.input('classId', sql.Int, parseInt(classId));
+         request.input('egyptTime', sql.DateTime, egyptTime);
++        request.input('user', sql.VarChar, userAdd || 'System');
++        request.input('activityKind', sql.NVarChar, activityKind || 'دراسة'); // 🆕 النشاط المطلوب تسكينه
+ 
+         // 1. التأكد من تطابق الفرع
+         const branchCheck = await request.query(
+@@ -120,7 +122,7 @@ const assignStudent = async (req, res) => {
+         // 2. التأكد من السعة
+         const capacityCheck = await request.query(`
+             SELECT 
+-                (C.Capacity - (SELECT COUNT(*) FROM tbl_ChildClassHistory WHERE Class_ID = @classId AND LeaveDate IS NULL)) as Remaining
++                (C.Capacity - (SELECT COUNT(*) FROM tbl_ChildClassHistory WHERE Class_ID = @classId AND LeaveDate IS NULL AND ActivityKind = @activityKind)) as Remaining
+             FROM tbl_Classroom C WHERE C.Class_ID = @classId
+         `);
+         
+@@ -128,22 +130,20 @@ const assignStudent = async (req, res) => {
+             await transaction.rollback();
+             return res.status(400).json({ 
+                 success: false,
+-                message: "هذا الفصل ممتلئ بالكامل" 
++                message: "هذا الفصل ممتلئ بالكامل في هذا النشاط" 
+             });
+         }
+ 
+-        // 3. إغلاق الفصل القديم
++        // 3. إغلاق سجل النشاط نفسه فقط إن وجد (المرحلة 2: بقية أنشطة الطفل لا تُمس)
+         await request.query(`
+             UPDATE tbl_ChildClassHistory 
+             SET LeaveDate = @egyptTime 
+-            WHERE Child_ID = @childId AND LeaveDate IS NULL
++            WHERE Child_ID = @childId AND LeaveDate IS NULL AND ActivityKind = @activityKind
+         `);
+ 
+         // 4. فتح السجل الجديد
+         request.input('notes', sql.NVarChar, notes || '');
+-        request.input('user', sql.VarChar, userAdd || 'System');
+         request.input('sessionId', sql.SmallInt, sessionId || null); // اختياري
+-        request.input('activityKind', sql.NVarChar, activityKind || 'دراسة'); // 🆕 النشاط
+         
+         await request.query(`
+             INSERT INTO tbl_ChildClassHistory 
+@@ -297,7 +297,7 @@ const removeTeacherFromClass = async (req, res) => {
+ // 5. جلب الأطفال غير المسكنين
+ // ================================================================
+ const getUnassignedChildren = async (req, res) => {
+-    const { branchId } = req.query;
++    const { branchId, activityKind } = req.query;
+ 
+     if (!branchId || isNaN(branchId)) {
+         return res.status(400).json({ 
+@@ -309,6 +309,9 @@ const getUnassignedChildren = async (req, res) => {
+     try {
+         const request = new sql.Request();
+         request.input('branchId', sql.SmallInt, parseInt(branchId));
++        // المرحلة 2: عند تحديد نشاط، "غير المسكن" يعني بلا سجل مفتوح في هذا النشاط فقط
++        const activityFilter = activityKind ? 'AND H.ActivityKind = @activityKind' : '';
++        if (activityKind) request.input('activityKind', sql.NVarChar, activityKind);
+ 
+         const result = await request.query(`
+             SELECT C.ID_Child, C.FullNameArabic, C.Age, C.birthDate
+@@ -317,7 +320,7 @@ const getUnassignedChildren = async (req, res) => {
+             AND C.Status = 1
+             AND NOT EXISTS (
+                 SELECT 1 FROM tbl_ChildClassHistory H 
+-                WHERE H.Child_ID = C.ID_Child AND H.LeaveDate IS NULL
++                WHERE H.Child_ID = C.ID_Child AND H.LeaveDate IS NULL ${activityFilter}
+             )
+             ORDER BY C.FullNameArabic
+         `);
+@@ -534,7 +537,7 @@ const getClassById = async (req, res) => {
+                 C.IsActive,
+                 C.Addtime,
+                 C.editTime,
+-                (SELECT COUNT(*) 
++                (SELECT COUNT(DISTINCT H.Child_ID) 
+                  FROM tbl_ChildClassHistory H 
+                  WHERE H.Class_ID = C.Class_ID AND H.LeaveDate IS NULL) AS CurrentStudentCount
+             FROM tbl_Classroom C
+@@ -728,7 +731,7 @@ const removeStudentFromClass = async (req, res) => {
+ // 12. نقل طفل لفصل آخر
+ // ================================================================
+ const transferStudent = async (req, res) => {
+-    const { childId, fromClassId, toClassId, notes, userAdd } = req.body;
++    const { childId, fromClassId, toClassId, notes, userAdd, activityKind } = req.body;
+ 
+     // Validation
+     if (!childId || !fromClassId || !toClassId) {
+@@ -774,10 +777,40 @@ const transferStudent = async (req, res) => {
+             });
+         }
+ 
+-        // 2. التأكد من سعة الفصل الجديد
++        // 2. جلب سجل النشاط المطلوب نقله (المرحلة 2: النقل يخص نشاطاً واحداً بعينه)
++        if (activityKind) request.input('activityKind', sql.NVarChar, activityKind);
++        const openRecords = await request.query(`
++            SELECT RecordID, ActivityKind, SessionID
++            FROM tbl_ChildClassHistory
++            WHERE Child_ID = @childId AND Class_ID = @fromClassId AND LeaveDate IS NULL
++            ${activityKind ? 'AND ActivityKind = @activityKind' : ''}
++        `);
++
++        if (openRecords.recordset.length === 0) {
++            await transaction.rollback();
++            return res.status(404).json({
++                success: false,
++                message: 'الطفل غير موجود في الفصل المحدد'
++            });
++        }
++
++        if (openRecords.recordset.length > 1) {
++            await transaction.rollback();
++            return res.status(400).json({
++                success: false,
++                message: 'الطفل مسكن في أكثر من نشاط داخل هذا الفصل. حدد النشاط المطلوب نقله'
++            });
++        }
++
++        const sourceRecord = openRecords.recordset[0];
++        request.input('srcRecordId', sql.Int, sourceRecord.RecordID);
++        request.input('srcActivity', sql.NVarChar, sourceRecord.ActivityKind || 'دراسة');
++        request.input('srcSession', sql.SmallInt, sourceRecord.SessionID != null ? sourceRecord.SessionID : null);
++
++        // 3. التأكد من سعة الفصل الجديد داخل النشاط نفسه
+         const capacityCheck = await request.query(`
+             SELECT 
+-                (C.Capacity - (SELECT COUNT(*) FROM tbl_ChildClassHistory WHERE Class_ID = @toClassId AND LeaveDate IS NULL)) as Remaining
++                (C.Capacity - (SELECT COUNT(*) FROM tbl_ChildClassHistory WHERE Class_ID = @toClassId AND LeaveDate IS NULL AND ActivityKind = @srcActivity)) as Remaining
+             FROM tbl_Classroom C WHERE C.Class_ID = @toClassId
+         `);
+ 
+@@ -789,11 +822,11 @@ const transferStudent = async (req, res) => {
+             });
+         }
+ 
+-        // 3. إغلاق السجل القديم
++        // 4. إغلاق سجل النشاط المنقول وحده
+         const closeResult = await request.query(`
+             UPDATE tbl_ChildClassHistory
+             SET LeaveDate = @egyptTime, useredit = @user, editTime = @egyptTime
+-            WHERE Child_ID = @childId AND Class_ID = @fromClassId AND LeaveDate IS NULL
++            WHERE RecordID = @srcRecordId AND LeaveDate IS NULL
+         `);
+ 
+         if (closeResult.rowsAffected[0] === 0) {
+@@ -804,12 +837,12 @@ const transferStudent = async (req, res) => {
+             });
+         }
+ 
+-        // 4. فتح سجل جديد في الفصل الجديد
++        // 5. فتح سجل جديد في الفصل الجديد بنفس النشاط والموسم (المرحلة 2)
+         await request.query(`
+             INSERT INTO tbl_ChildClassHistory 
+-            (Child_ID, Class_ID, JoinDate, Notes, userAdd, Addtime)
++            (Child_ID, Class_ID, JoinDate, Notes, SessionID, ActivityKind, userAdd, Addtime)
+             VALUES 
+-            (@childId, @toClassId, @egyptTime, @notes, @user, @egyptTime)
++            (@childId, @toClassId, @egyptTime, @notes, @srcSession, @srcActivity, @user, @egyptTime)
+         `);
+ 
+         await transaction.commit();
+@@ -858,13 +891,13 @@ const getAvailableClassesForTransfer = async (req, res) => {
+                 C.Class_ID,
+                 C.ClassName,
+                 C.Capacity,
+-                (SELECT COUNT(*) FROM tbl_ChildClassHistory WHERE Class_ID = C.Class_ID AND LeaveDate IS NULL) as CurrentCount,
+-                (C.Capacity - (SELECT COUNT(*) FROM tbl_ChildClassHistory WHERE Class_ID = C.Class_ID AND LeaveDate IS NULL)) as RemainingSeats
++                (SELECT COUNT(DISTINCT Child_ID) FROM tbl_ChildClassHistory WHERE Class_ID = C.Class_ID AND LeaveDate IS NULL) as CurrentCount,
++                (C.Capacity - (SELECT COUNT(DISTINCT Child_ID) FROM tbl_ChildClassHistory WHERE Class_ID = C.Class_ID AND LeaveDate IS NULL)) as RemainingSeats
+             FROM tbl_Classroom C
+             WHERE C.BranchID = (SELECT BranchID FROM tbl_Classroom WHERE Class_ID = @classId)
+             AND C.Class_ID != @classId
+             AND C.IsActive = 1
+-            AND (C.Capacity - (SELECT COUNT(*) FROM tbl_ChildClassHistory WHERE Class_ID = C.Class_ID AND LeaveDate IS NULL)) > 0
++            AND (C.Capacity - (SELECT COUNT(DISTINCT Child_ID) FROM tbl_ChildClassHistory WHERE Class_ID = C.Class_ID AND LeaveDate IS NULL)) > 0
+             ORDER BY C.ClassName
+         `);
+ 
+@@ -908,7 +941,7 @@ const getClassStatistics = async (req, res) => {
+                 C.Capacity,
+                 
+                 -- عدد الطلاب الحاليين
+-                (SELECT COUNT(*) 
++                (SELECT COUNT(DISTINCT H.Child_ID) 
+                  FROM tbl_ChildClassHistory H 
+                  WHERE H.Class_ID = C.Class_ID AND H.LeaveDate IS NULL) AS CurrentStudentCount,
+                 

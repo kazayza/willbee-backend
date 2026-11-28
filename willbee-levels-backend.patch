@@ -1,0 +1,210 @@
+diff --git a/controllers/classController.js b/controllers/classController.js
+index 8621f7b..c11b0c6 100644
+--- a/controllers/classController.js
++++ b/controllers/classController.js
+@@ -55,9 +55,11 @@ const getClassesDashboard = async (req, res) => {
+                 C.Capacity,
+                 C.Notes,
+                 C.IsActive,
+-                
+-                (SELECT COUNT(DISTINCT H.Child_ID) 
+-                 FROM tbl_ChildClassHistory H 
++                C.LevelID,
++                LV.LevelName,
++
++                (SELECT COUNT(DISTINCT H.Child_ID)
++                 FROM tbl_ChildClassHistory H
+                  WHERE H.Class_ID = C.Class_ID AND H.LeaveDate IS NULL) AS CurrentStudentCount,
+ 
+                 STUFF((SELECT ', ' + E.empName
+@@ -67,6 +69,7 @@ const getClassesDashboard = async (req, res) => {
+                        FOR XML PATH('')), 1, 2, '') AS TeachersNames
+ 
+             FROM tbl_Classroom C
++            LEFT JOIN tbl_ClassLevel LV ON LV.LevelID = C.LevelID
+             WHERE C.BranchID = @branchId AND C.IsActive = 1
+             ORDER BY C.ClassName
+         `;
+@@ -488,11 +491,76 @@ const getUnassignedChildren = async (req, res) => {
+     }
+ };
+ 
++// ================================================================
++// 5-ب. أنواع الفصول (المستويات): قائمة الأنواع النشطة مرتبة
++// ================================================================
++const getClassLevels = async (req, res) => {
++    try {
++        const request = new sql.Request();
++        const result = await request.query(`
++            SELECT LevelID, LevelName, SortOrder
++            FROM tbl_ClassLevel
++            WHERE IsActive = 1
++            ORDER BY SortOrder, LevelID
++        `);
++        res.status(200).json({ success: true, count: result.recordset.length, data: result.recordset });
++    } catch (err) {
++        console.error('getClassLevels Error:', err);
++        res.status(500).json({ success: false, message: 'خطأ في جلب أنواع الفصول', error: err.message });
++    }
++};
++
++// ================================================================
++// 5-ج. إضافة نوع فصل جديد (يديره المالك بنفسه من التطبيق)
++// ================================================================
++const addClassLevel = async (req, res) => {
++    const { levelName, sortOrder, userAdd } = req.body || {};
++
++    if (!levelName || !String(levelName).trim()) {
++        return res.status(400).json({ success: false, message: 'اسم النوع مطلوب' });
++    }
++
++    try {
++        const request = new sql.Request();
++        request.input('name', sql.NVarChar, String(levelName).trim());
++        request.input('user', sql.VarChar, userAdd || 'System');
++        request.input('egyptTime', sql.DateTime, getEgyptTime());
++
++        // الترتيب: ما أرسله التطبيق، وإلا بعد آخر نوع موجود
++        let orderValue = parseInt(sortOrder);
++        if (isNaN(orderValue)) {
++            const maxResult = await request.query(
++                `SELECT ISNULL(MAX(SortOrder), 0) AS MaxOrder FROM tbl_ClassLevel`
++            );
++            orderValue = (maxResult.recordset[0].MaxOrder || 0) + 1;
++        }
++        request.input('ord', sql.Int, orderValue);
++
++        const result = await request.query(`
++            INSERT INTO tbl_ClassLevel (LevelName, SortOrder, IsActive, userAdd, Addtime)
++            OUTPUT INSERTED.LevelID, INSERTED.LevelName, INSERTED.SortOrder
++            VALUES (@name, @ord, 1, @user, @egyptTime)
++        `);
++
++        res.status(201).json({
++            success: true,
++            message: 'تمت إضافة النوع بنجاح',
++            data: result.recordset[0]
++        });
++    } catch (err) {
++        console.error('addClassLevel Error:', err);
++        if (err.number === 2627 || err.number === 2601) {
++            return res.status(409).json({ success: false, message: 'هذا النوع موجود بالفعل' });
++        }
++        res.status(500).json({ success: false, message: 'فشل إضافة النوع', error: err.message });
++    }
++};
++
+ // ================================================================
+ // 6. إضافة فصل جديد
+ // ================================================================
+ const addClass = async (req, res) => {
+-    const { className, branchId, capacity, notes, userAdd } = req.body;
++    const { className, branchId, capacity, notes, userAdd, levelId } = req.body;
+ 
+     console.log('addClass Request:', req.body);
+ 
+@@ -515,13 +583,14 @@ const addClass = async (req, res) => {
+         request.input('notes', sql.NVarChar, notes || '');
+         request.input('user', sql.VarChar, userAdd || 'System');
+         request.input('egyptTime', sql.DateTime, egyptTime);
++        request.input('level', sql.Int, (levelId === undefined || levelId === null || isNaN(parseInt(levelId))) ? null : parseInt(levelId));
+ 
+         const result = await request.query(`
+-            INSERT INTO tbl_Classroom 
+-            (ClassName, BranchID, Capacity, Notes, IsActive, userAdd, Addtime)
++            INSERT INTO tbl_Classroom
++            (ClassName, BranchID, Capacity, Notes, IsActive, LevelID, userAdd, Addtime)
+             OUTPUT INSERTED.Class_ID
+-            VALUES 
+-            (@name, @branch, @cap, @notes, 1, @user, @egyptTime)
++            VALUES
++            (@name, @branch, @cap, @notes, 1, @level, @user, @egyptTime)
+         `);
+ 
+         res.status(201).json({ 
+@@ -553,7 +622,7 @@ const addClass = async (req, res) => {
+ // ================================================================
+ const updateClass = async (req, res) => {
+     const { id } = req.params;
+-    const { className, capacity, notes, isActive, userEdit } = req.body;
++    const { className, capacity, notes, isActive, userEdit, levelId } = req.body;
+ 
+     // Debug
+     console.log('updateClass - ID:', id);
+@@ -603,7 +672,7 @@ const updateClass = async (req, res) => {
+ 
+         // التأكد من وجود الفصل
+         const checkExist = await request.query(
+-            `SELECT Class_ID, BranchID FROM tbl_Classroom WHERE Class_ID = @id`
++            `SELECT Class_ID, BranchID, LevelID FROM tbl_Classroom WHERE Class_ID = @id`
+         );
+         
+         if (checkExist.recordset.length === 0) {
+@@ -616,6 +685,13 @@ const updateClass = async (req, res) => {
+         const branchId = checkExist.recordset[0].BranchID;
+         request.input('branchId', sql.SmallInt, branchId);
+ 
++        // نوع الفصل: إن لم يرسله التطبيق أبقينا القيمة الحالية، وإن أرسل قيمة
++        // خالية مسحنا النوع، وإن أرسل رقمًا اعتمدناه
++        const levelValue = levelId === undefined
++            ? checkExist.recordset[0].LevelID
++            : (levelId === null || isNaN(parseInt(levelId)) ? null : parseInt(levelId));
++        request.input('level', sql.Int, levelValue);
++
+         // التأكد من عدم تكرار الاسم
+         const duplicateCheck = await request.query(`
+             SELECT 1 FROM tbl_Classroom 
+@@ -632,11 +708,12 @@ const updateClass = async (req, res) => {
+         // التنفيذ
+         await request.query(`
+             UPDATE tbl_Classroom
+-            SET 
++            SET
+                 ClassName = @name,
+                 Capacity = @cap,
+                 Notes = @notes,
+                 IsActive = @active,
++                LevelID = @level,
+                 useredit = @user,
+                 editTime = @egyptTime
+             WHERE Class_ID = @id
+@@ -682,12 +759,15 @@ const getClassById = async (req, res) => {
+                 C.Capacity,
+                 C.Notes,
+                 C.IsActive,
++                C.LevelID,
++                LV.LevelName,
+                 C.Addtime,
+                 C.editTime,
+-                (SELECT COUNT(DISTINCT H.Child_ID) 
+-                 FROM tbl_ChildClassHistory H 
++                (SELECT COUNT(DISTINCT H.Child_ID)
++                 FROM tbl_ChildClassHistory H
+                  WHERE H.Class_ID = C.Class_ID AND H.LeaveDate IS NULL) AS CurrentStudentCount
+             FROM tbl_Classroom C
++            LEFT JOIN tbl_ClassLevel LV ON LV.LevelID = C.LevelID
+             WHERE C.Class_ID = @id
+         `);
+ 
+@@ -1585,6 +1665,8 @@ module.exports = {
+     getAvailableClassesForTransfer,
+     getClassStatistics,
+     getClassActivities,
++    getClassLevels,
++    addClassLevel,
+     getClassActiveActivities,
+     archiveClasses,
+     getClassesArchive,
+diff --git a/routes/classRoutes.js b/routes/classRoutes.js
+index 729adbe..a5536e3 100644
+--- a/routes/classRoutes.js
++++ b/routes/classRoutes.js
+@@ -9,6 +9,8 @@ router.get('/dashboard', classController.getClassesDashboard);
+ 
+ // جلب قائمة أنواع الأنشطة (دراسة + أنشطة) 🆕
+ router.get('/activities', classController.getClassActivities);
++router.get('/levels', classController.getClassLevels);
++router.post('/levels', classController.addClassLevel);
+ 
+ // أرشيف الفصول الشامل 🆕
+ router.get('/archive', classController.getClassesArchive);
