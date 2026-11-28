@@ -22,6 +22,18 @@ const validateRequired = (fields, res) => {
     return true;
 };
 
+// ========== دالة مساعدة: تطبيع النص العربي للبحث ==========
+// توحيد الهمزات والألف المقصورة والتاء المربوطة وإزالة التشكيل
+// حتى يجد البحث الاسم مهما اختلفت طريقة كتابته
+const normalizeArabicText = (s) => (s || '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/ؤ/g, 'و')
+    .replace(/ئ/g, 'ي')
+    .replace(/[ً-ٟ]/g, '')
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x660));
+
 // ================================================================
 // 1. لوحة تحكم الفصول (Dashboard)
 // ================================================================
@@ -289,6 +301,96 @@ const removeTeacherFromClass = async (req, res) => {
             success: false,
             message: 'خطأ في إلغاء التكليف', 
             error: err.message 
+        });
+    }
+};
+
+// ================================================================
+// 4ب. بحث الأطفال بالاسم أو الهاتف داخل فرع — لشاشة بحث الفصول
+// الاسم عربي أو إنجليزي، مع تجاهل الهمزات والتاء المربوطة
+// والألف المقصورة وحالة الأحرف، ويعيد أماكن تسكين الطفل الحالية
+// ================================================================
+const searchChildrenForClasses = async (req, res) => {
+    const { branchId, q } = req.query;
+
+    if (!branchId || isNaN(branchId)) {
+        return res.status(400).json({
+            success: false,
+            message: 'رقم الفرع مطلوب ويجب أن يكون رقم صحيح'
+        });
+    }
+
+    const term = (q || '').trim();
+    if (term.length < 2) {
+        return res.status(200).json({ success: true, count: 0, data: [] });
+    }
+
+    try {
+        const request = new sql.Request();
+        request.input('branchId', sql.SmallInt, parseInt(branchId));
+        request.input('term', sql.NVarChar, '%' + normalizeArabicText(term) + '%');
+
+        // البحث برقم الهاتف عند كتابة ثلاثة أرقام على الأقل
+        const digits = term.replace(/\D/g, '');
+        const hasPhone = digits.length >= 3;
+        if (hasPhone) request.input('phone', sql.VarChar, '%' + digits + '%');
+        const phoneSql = hasPhone
+            ? `OR C.FatherMobile1 LIKE @phone OR C.FatherMobile2 LIKE @phone
+               OR C.MotherMobile1 LIKE @phone OR C.MotherMobile2 LIKE @phone`
+            : '';
+
+        // تطبيع أعمدة الأسماء في قاعدة البيانات بالتعديلات نفسها
+        const norm = (col) => `REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(${col}, N'أ', N'ا'), N'إ', N'ا'), N'آ', N'ا'), N'ٱ', N'ا'), N'ة', N'ه'), N'ى', N'ي'), N'ؤ', N'و'), N'ئ', N'ي')`;
+
+        const result = await request.query(`
+            SELECT TOP 30
+                C.ID_Child, C.FullNameArabic, C.FullNameEnglish, C.Age,
+                C.FatherMobile1, C.MotherMobile1
+            FROM tbl_Child C
+            WHERE C.Branch = @branchId AND C.Status = 1
+              AND (
+                ${norm('C.FullNameArabic')} LIKE @term
+                OR ${norm('C.FullNameEnglish')} LIKE @term
+                ${phoneSql}
+              )
+            ORDER BY C.FullNameArabic
+        `);
+
+        const children = result.recordset;
+
+        // أماكن التسكين الحالية لكل طفل (سجل مفتوح لكل نشاط)
+        if (children.length > 0) {
+            const ids = children.map(c => c.ID_Child).join(',');
+            const placements = await request.query(`
+                SELECT H.Child_ID, H.Class_ID, H.ActivityKind, CL.ClassName
+                FROM tbl_ChildClassHistory H
+                INNER JOIN tbl_Classroom CL ON CL.Class_ID = H.Class_ID
+                WHERE H.LeaveDate IS NULL AND H.Child_ID IN (${ids})
+                ORDER BY H.ActivityKind
+            `);
+            const byChild = {};
+            for (const p of placements.recordset) {
+                (byChild[p.Child_ID] = byChild[p.Child_ID] || []).push({
+                    classId: p.Class_ID,
+                    className: p.ClassName,
+                    activityKind: p.ActivityKind
+                });
+            }
+            for (const c of children) c.placements = byChild[c.ID_Child] || [];
+        }
+
+        res.status(200).json({
+            success: true,
+            count: children.length,
+            data: children
+        });
+
+    } catch (err) {
+        console.error('searchChildrenForClasses Error:', err);
+        res.status(500).json({
+            success: false,
+            message: 'خطأ في البحث عن الأطفال',
+            error: err.message
         });
     }
 };
@@ -1426,6 +1528,7 @@ module.exports = {
     addTeacherToClass,
     removeTeacherFromClass,
     getUnassignedChildren,
+    searchChildrenForClasses,
     addClass,
     updateClass,
     getClassById,
