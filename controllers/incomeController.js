@@ -107,7 +107,7 @@ const addIncome = async (req, res) => {
         const headResult = await requestHead.query(`
             INSERT INTO tbl_income (incomeDate, incomeByan, userAdd, Addtime, IncomeDone)
             OUTPUT inserted.ID
-            VALUES (@date, @byan, @user, GETDATE(), 1)
+            VALUES (@date, @byan, @user, GETDATE(), 0)
         `);
 
         const newIncomeID = headResult.recordset[0].ID;
@@ -172,7 +172,7 @@ const addSubscriptionPayment = async (req, res) => {
         const headResult = await requestHead.query(`
             INSERT INTO tbl_income (incomeDate, incomeByan, userAdd, Addtime, IncomeDone)
             OUTPUT inserted.ID
-            VALUES (@incomeDate, @byan, @userAdd, @addTime, 1)
+            VALUES (@incomeDate, @byan, @userAdd, @addTime, 0)
         `);
 
         const newIncomeID = headResult.recordset[0].ID;
@@ -447,7 +447,7 @@ const addGeneralIncome = async (req, res) => {
         const headResult = await requestHead.query(`
             INSERT INTO tbl_income (incomeDate, incomeByan, userAdd, Addtime, IncomeDone)
             OUTPUT inserted.ID
-            VALUES (@incomeDate, @byan, @userAdd, @addTime, 1)
+            VALUES (@incomeDate, @byan, @userAdd, @addTime, 0)
         `);
 
         const newIncomeID = headResult.recordset[0].ID;
@@ -542,6 +542,104 @@ const checkReceiptNumber = async (req, res) => {
 };
 
 // ═══════════════════════════════════════════════════════════════
+// 10. إيرادات بانتظار المراجعة (IncomeDone = 0) مع فلاتر بحث
+// ═══════════════════════════════════════════════════════════════
+const getPendingReviewIncomes = async (req, res) => {
+    const { q, receiptNo, fromDate, toDate, branchId, kindId } = req.query;
+    try {
+        const normalize = (t) => (t || '')
+            .toString()
+            .toLowerCase()
+            .replace(/[ً-ٰٟ]/g, '')
+            .replace(/[أإآٱ]/g, 'ا')
+            .replace(/ؤ/g, 'و')
+            .replace(/ئ/g, 'ي')
+            .replace(/ة/g, 'ه')
+            .replace(/ى/g, 'ي')
+            .trim();
+        const norm = (col) => `REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(${col}, N'أ', N'ا'), N'إ', N'ا'), N'آ', N'ا'), N'ٱ', N'ا'), N'ة', N'ه'), N'ى', N'ي'), N'ؤ', N'و'), N'ئ', N'ي')`;
+
+        const request = new sql.Request();
+        request.input('q', sql.NVarChar, q ? `%${normalize(q)}%` : null);
+        request.input('receipt', sql.VarChar, receiptNo || null);
+        request.input('fromDate', sql.Date, fromDate || null);
+        request.input('toDate', sql.Date, toDate || null);
+        request.input('branchId', sql.SmallInt, branchId ? parseInt(branchId) : null);
+        request.input('kindId', sql.SmallInt, kindId ? parseInt(kindId) : null);
+
+        const result = await request.query(`
+            SELECT i.ID AS id, i.incomeDate, i.userAdd, i.Addtime,
+                   d.incomeAmount AS amount, d.child_ID AS childId,
+                   c.FullNameArabic AS childName,
+                   d.incomeKind AS kindId, k.incomeKind AS kindName,
+                   d.incomBranchtxt AS branchId, b.branchName AS branchName,
+                   d.incomeSessiontxt AS sessionId,
+                   d.ReceiptNumber AS receiptNo, d.Notes AS notes
+            FROM tbl_income i
+            OUTER APPLY (
+                SELECT TOP 1 * FROM tbl_incomeDetalis dd
+                WHERE dd.IDincome = i.ID ORDER BY dd.ID
+            ) d
+            LEFT JOIN tbl_Child c ON c.ID_Child = d.child_ID
+            LEFT JOIN tbl_incomeKind k ON k.ID = d.incomeKind
+            LEFT JOIN tbl_Branch b ON b.IDbranch = d.incomBranchtxt
+            WHERE ISNULL(i.IncomeDone, 0) = 0
+              AND (@q IS NULL OR ${norm('c.FullNameArabic')} LIKE @q)
+              AND (@receipt IS NULL OR d.ReceiptNumber = @receipt)
+              AND (@fromDate IS NULL OR i.incomeDate >= @fromDate)
+              AND (@toDate IS NULL OR i.incomeDate < DATEADD(day, 1, @toDate))
+              AND (@branchId IS NULL OR d.incomBranchtxt = @branchId)
+              AND (@kindId IS NULL OR d.incomeKind = @kindId)
+            ORDER BY i.ID DESC
+        `);
+        res.json(result.recordset);
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ message: 'Error fetching pending incomes', error: err.message });
+    }
+};
+
+// ═══════════════════════════════════════════════════════════════
+// 11. اعتماد مراجعة إيراد واحد (done=1) أو إعادته للانتظار (done=0)
+// ═══════════════════════════════════════════════════════════════
+const reviewIncome = async (req, res) => {
+    const { id } = req.params;
+    const done = req.body && req.body.done === 0 ? 0 : 1;
+    try {
+        const request = new sql.Request();
+        request.input('id', sql.Int, id);
+        request.input('done', sql.Bit, done);
+        await request.query(`UPDATE tbl_income SET IncomeDone = @done WHERE ID = @id`);
+        res.json({ success: true, message: done ? 'تمت المراجعة' : 'أُعيد إلى الانتظار' });
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ success: false, message: 'Error reviewing income', error: err.message });
+    }
+};
+
+// ═══════════════════════════════════════════════════════════════
+// 12. مراجعة جماعية لقائمة معرّفات
+// ═══════════════════════════════════════════════════════════════
+const reviewIncomesBulk = async (req, res) => {
+    const ids = (req.body && Array.isArray(req.body.ids) ? req.body.ids : [])
+        .map((x) => parseInt(x))
+        .filter((x) => Number.isInteger(x) && x > 0);
+    if (ids.length === 0) {
+        return res.status(400).json({ success: false, message: 'لا توجد عناصر للمراجعة' });
+    }
+    try {
+        const request = new sql.Request();
+        const result = await request.query(
+            `UPDATE tbl_income SET IncomeDone = 1 WHERE ID IN (${ids.join(',')})`
+        );
+        res.json({ success: true, count: ids.length, message: 'تمت مراجعة الكل' });
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ success: false, message: 'Error bulk reviewing', error: err.message });
+    }
+};
+
+// ═══════════════════════════════════════════════════════════════
 // 7. جلب إيراد واحد بالـ ID
 // ═══════════════════════════════════════════════════════════════
 const getIncomeById = async (req, res) => {
@@ -630,7 +728,8 @@ const updateIncome = async (req, res) => {
             SET incomeDate = @incomeDate,
                 incomeByan = @byan,
                 useredit = @useredit,
-                editTime = @editTime
+                editTime = @editTime,
+                IncomeDone = 0
             WHERE ID = @id
         `);
 
@@ -840,6 +939,9 @@ module.exports = {
     getChildSubscriptionDetails,
     addGeneralIncome,
     checkReceiptNumber,
+    getPendingReviewIncomes,
+    reviewIncome,
+    reviewIncomesBulk,
     getIncomeById,
     updateIncome,
     deleteIncome,

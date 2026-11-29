@@ -19,6 +19,9 @@ router.get('/kinds/all', incomeController.getIncomeKinds); // احتياطي ل�
 // فحص تكرار رقم الإيصال الورقي
 router.get('/receipt-check', incomeController.checkReceiptNumber);
 
+// إيرادات بانتظار المراجعة
+router.get('/pending-review', incomeController.getPendingReviewIncomes);
+
 // بيانات اشتراك طفل
 router.get('/subscription/:childId/:sessionId/:type', incomeController.getChildSubscriptionDetails);
 
@@ -41,6 +44,10 @@ router.post('/subscription', incomeController.addSubscriptionPayment);
 
 // تحصيل إيراد عام
 router.post('/general', incomeController.addGeneralIncome);
+
+// مراجعة الإيرادات (اعتماد جماعي + اعتماد فردي أو إعادة للانتظار)
+router.post('/review-bulk', incomeController.reviewIncomesBulk);
+router.post('/:id/review', incomeController.reviewIncome);
 
 // تعديل وحذف إيراد
 router.put('/:id', incomeController.updateIncome);
