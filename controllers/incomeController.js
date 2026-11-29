@@ -428,6 +428,10 @@ const addGeneralIncome = async (req, res) => {
         payDate
     } = req.body;
 
+    if (!amount || isNaN(amount) || Number(amount) <= 0) {
+        return res.status(400).json({ success: false, message: 'مبلغ غير صحيح' });
+    }
+
     const transaction = new sql.Transaction();
 
     try {
@@ -503,6 +507,37 @@ await notifyAdminsAndAccountants(
             message: 'فشلت عملية التحصيل', 
             error: err.message 
         });
+    }
+};
+
+// ═══════════════════════════════════════════════════════════════
+// 6-ب. فحص تكرار رقم الإيصال الورقي (تنبيه قبل التحصيل لا منع)
+// ═══════════════════════════════════════════════════════════════
+const checkReceiptNumber = async (req, res) => {
+    const { receiptNo } = req.query;
+    if (!receiptNo || !receiptNo.toString().trim()) {
+        return res.json({ exists: false });
+    }
+    try {
+        const request = new sql.Request();
+        request.input('receipt', sql.VarChar, receiptNo.toString().trim());
+        const result = await request.query(`
+            SELECT TOP 1 d.date_Pay, c.FullNameArabic
+            FROM tbl_incomeDetalis d
+            LEFT JOIN tbl_Child c ON c.ID_Child = d.child_ID
+            WHERE d.ReceiptNumber = @receipt
+            ORDER BY d.ID DESC
+        `);
+        if (result.recordset.length === 0) return res.json({ exists: false });
+        const row = result.recordset[0];
+        return res.json({
+            exists: true,
+            datePay: row.date_Pay,
+            childName: row.FullNameArabic || ''
+        });
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ message: 'Error checking receipt', error: err.message });
     }
 };
 
@@ -804,6 +839,7 @@ module.exports = {
     addSubscriptionPayment,      
     getChildSubscriptionDetails,
     addGeneralIncome,
+    checkReceiptNumber,
     getIncomeById,
     updateIncome,
     deleteIncome,

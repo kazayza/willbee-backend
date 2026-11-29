@@ -16,6 +16,9 @@ router.get('/filter', incomeController.filterIncomes);
 router.get('/kinds', incomeController.getIncomeKinds); // رجعتها kinds بس عشان متلخبطش الـ Flutter
 router.get('/kinds/all', incomeController.getIncomeKinds); // احتياطي لو بتستخدم ده
 
+// فحص تكرار رقم الإيصال الورقي
+router.get('/receipt-check', incomeController.checkReceiptNumber);
+
 // بيانات اشتراك طفل
 router.get('/subscription/:childId/:sessionId/:type', incomeController.getChildSubscriptionDetails);
 
