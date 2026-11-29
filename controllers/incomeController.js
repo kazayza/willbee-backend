@@ -157,6 +157,10 @@ const addSubscriptionPayment = async (req, res) => {
         payDate          // تاريخ الدفع (من الموبايل)
     } = req.body;
 
+    if (!amount || isNaN(amount) || Number(amount) <= 0) {
+        return res.status(400).json({ success: false, message: 'مبلغ غير صحيح' });
+    }
+
     const transaction = new sql.Transaction();
 
     try {
@@ -227,7 +231,8 @@ const addSubscriptionPayment = async (req, res) => {
 
                 const totalPaid = parseFloat(totalPaidResult.recordset[0].totalPaid || 0);
 
-                // نحسب إجمالي الأقساط المطلوبة لحد القسط الحالي (مرتبة بالتاريخ)
+                // إجمالي الالتزام التراكمي حتى هذا القسط (كل الأقساط حتى ترتيبه
+                // سواء كانت معلّمة مدفوعة أم لا)
                 const requestInstTotal = new sql.Request(transaction);
                 requestInstTotal.input('financeId', sql.Int, financeId);
                 requestInstTotal.input('instId', sql.Int, installmentId);
@@ -237,14 +242,15 @@ const addSubscriptionPayment = async (req, res) => {
                     FROM tbl_PaymentsChild 
                     WHERE PaymentID = @financeId 
                       AND ID <= @instId
-                      AND PaymentDone = 0
                 `);
 
                 const totalRequired = parseFloat(instTotalResult.recordset[0].totalRequired || 0);
 
-                // لو المدفوع >= مبلغ القسط المحدد، نعلم عليه مدفوع
-                if (totalPaid >= installmentAmount) {
+                // يُغلق القسط حين يغطي إجمالي المدفوع الالتزام التراكمي حتى
+                // ترتيبه، وتُغلق معه كل الأقساط السابقة المغطاة بالمدفوع
+                if (totalRequired > 0 && totalPaid >= totalRequired) {
                     const requestUpdateInst = new sql.Request(transaction);
+                    requestUpdateInst.input('financeId', sql.Int, financeId);
                     requestUpdateInst.input('instId', sql.Int, installmentId);
                     requestUpdateInst.input('useredit', sql.VarChar, userAdd);
                     requestUpdateInst.input('editTime', sql.DateTime, addTime);
@@ -256,7 +262,9 @@ const addSubscriptionPayment = async (req, res) => {
                             useredit = @useredit,
                             editTime = @editTime,
                             PaymentNotes = @notes
-                        WHERE ID = @instId
+                        WHERE PaymentID = @financeId
+                          AND ID <= @instId
+                          AND PaymentDone = 0
                     `);
                 }
             }
