@@ -24,6 +24,8 @@ const getAllChildren = async (req, res) => {
                     b.branchName,   -- اسم الفرع (للعرض)
                     c.Status,
                     c.Addtime,
+                    c.FatherMobile1,
+                    c.MotherMobile1,
                     v.ClassName,    -- اسم الفصل (A, B, C...)
                     v.Class_ID      -- رقم الفصل (المميز)
                 FROM tbl_Child c
@@ -46,6 +48,8 @@ const getAllChildren = async (req, res) => {
                     b.branchName,   -- اسم الفرع
                     c.Status,
                     c.Addtime,
+                    c.FatherMobile1,
+                    c.MotherMobile1,
                     v.ClassName,    -- اسم الفصل
                     v.Class_ID      -- رقم الفصل
                 FROM tbl_Child c
