@@ -1,0 +1,171 @@
+diff --git a/controllers/checkinController.js b/controllers/checkinController.js
+index d0a7aba..fea53f1 100644
+--- a/controllers/checkinController.js
++++ b/controllers/checkinController.js
+@@ -172,15 +172,47 @@ const notifyUsers = async (users, title, message, type) => {
+     }
+ };
+ 
+-const managerUsers = async () => {
++// قاعدة الاعتماد: الأدمن لكل الفروع، ومدير الفرع لفرعه فقط.
++// مدير الفرع = مستخدم دوره مدير وموظفه المرتبط يعمل في هذا الفرع.
++const approversForBranch = async (branchId) => {
+     const r = new sql.Request();
+-    const res = await r.query(`
+-        SELECT UserId, fcm_token FROM tbl_users
+-        WHERE ISNULL(IsActive, 1) = 1 AND Role IN ('Admin', 'Manager', 'admin')
+-    `);
++    const res = await r
++        .input('branchId', sql.SmallInt, branchId || -1)
++        .query(`
++            SELECT u.UserId, u.fcm_token
++            FROM tbl_users u
++            LEFT JOIN tbl_empolyee e ON e.ID = u.EmpID
++            WHERE ISNULL(u.IsActive, 1) = 1
++              AND (u.Role IN ('Admin', 'admin')
++                   OR (u.Role IN ('Manager', 'مدير')
++                       AND e.BranchID = @branchId))
++        `);
+     return res.recordset;
+ };
+ 
++// نطاق رؤية مستخدم من هويته: الأدمن يرى الكل، والمدير فرعه،
++// وغيرهما لا شيء. هوية غير معروفة ترجع null (لا رؤية).
++const resolveViewerScope = async (viewerUserId) => {
++    const uid = parseInt(viewerUserId, 10);
++    if (!uid) return null;
++    const r = new sql.Request();
++    const res = await r
++        .input('uid', sql.Int, uid)
++        .query(`
++            SELECT u.Role, e.BranchID
++            FROM tbl_users u
++            LEFT JOIN tbl_empolyee e ON e.ID = u.EmpID
++            WHERE u.UserId = @uid AND ISNULL(u.IsActive, 1) = 1
++        `);
++    if (res.recordset.length === 0) return null;
++    const row = res.recordset[0];
++    if (row.Role === 'Admin' || row.Role === 'admin') return { all: true };
++    if (row.Role === 'Manager' || row.Role === 'مدير') {
++        return { all: false, branchId: row.BranchID ?? -1 };
++    }
++    return { all: false, branchId: -1 };
++};
++
+ const userForEmployee = async (empId) => {
+     const r = new sql.Request();
+     const res = await r
+@@ -955,9 +987,9 @@ exports.createPermission = async (req, res) => {
+             PermType: PERM_TYPE_LABELS[type], Reason: String(reason).trim(),
+         });
+ 
+-        const managers = await managerUsers();
++        const approvers = await approversForBranch(emp.BranchID);
+         await notifyUsers(
+-            managers,
++            approvers,
+             'طلب إذن جديد',
+             `${emp.empName} طلب إذن ${PERM_TYPE_LABELS[type]} بتاريخ ${date}`,
+             'PermissionRequest'
+@@ -999,8 +1031,20 @@ exports.listMyPermissions = async (req, res) => {
+ exports.listPermissions = async (req, res) => {
+     try {
+         const status = (req.query.status || 'pending').toString();
++        // نطاق المشاهد: بلا هوية (نسخة تطبيق قديمة) الكل كما كان،
++        // وبالهوية: الأدمن الكل ومدير الفرع فرعه فقط
++        let scopeAll = 1;
++        let scopeBranch = -1;
++        if (req.query.viewerUserId) {
++            const scope = await resolveViewerScope(req.query.viewerUserId);
++            if (!scope) return res.json({ success: true, data: [] });
++            scopeAll = scope.all ? 1 : 0;
++            scopeBranch = scope.branchId ?? -1;
++        }
+         const request = new sql.Request();
+         request.input('status', sql.VarChar(10), status);
++        request.input('scopeAll', sql.Bit, scopeAll);
++        request.input('scopeBranch', sql.SmallInt, scopeBranch);
+         const result = await request.query(`
+             SELECT TOP 100 p.RequestID,
+                    CONVERT(varchar(10), p.RequestDate, 23) AS RequestDate,
+@@ -1011,6 +1055,7 @@ exports.listPermissions = async (req, res) => {
+             INNER JOIN tbl_empolyee e ON e.ID = p.EmpID
+             LEFT JOIN tbl_Branch b ON b.IDbranch = e.BranchID
+             WHERE (@status = 'all' OR p.Status = @status)
++              AND (@scopeAll = 1 OR e.BranchID = @scopeBranch)
+             ORDER BY CASE WHEN p.Status = 'pending' THEN 0 ELSE 1 END,
+                      p.RequestID DESC
+         `);
+@@ -1023,36 +1068,59 @@ exports.listPermissions = async (req, res) => {
+ exports.decidePermission = async (req, res) => {
+     try {
+         const id = parseInt(req.params.id, 10);
+-        const { status, byName } = req.body || {};
++        const { status, byName, deciderUserId } = req.body || {};
+         if (status !== 'approved' && status !== 'rejected') {
+             return res
+                 .status(400)
+                 .json({ success: false, message: 'قرار غير صحيح' });
+         }
+-        const updReq = new sql.Request();
+-        const upd = await updReq
++        // الطلب وفرع صاحبه أولًا: للتحقق من النطاق قبل أي قرار
++        const lookReq = new sql.Request();
++        const look = await lookReq
+             .input('id', sql.Int, id)
+-            .input('status', sql.VarChar(10), status)
+-            .input('byName', sql.NVarChar(100), byName || '')
+             .query(`
+-                UPDATE tbl_PermissionRequest
+-                SET Status = @status, DecidedBy = @byName,
+-                    DecidedAt = ${EGYPT_TS}
+-                WHERE RequestID = @id AND Status = 'pending';
+-                SELECT p.EmpID, p.PermType,
++                SELECT p.EmpID, p.PermType, p.Status,
+                        CONVERT(varchar(10), p.RequestDate, 23) AS RequestDate,
+-                       e.empName
++                       e.empName, e.BranchID
+                 FROM tbl_PermissionRequest p
+                 INNER JOIN tbl_empolyee e ON e.ID = p.EmpID
+                 WHERE p.RequestID = @id;
+             `);
+-        const updatedCount = (upd.rowsAffected && upd.rowsAffected[0]) || 0;
+-        const info = upd.recordsets[upd.recordsets.length - 1][0];
++        const info = look.recordset[0];
+         if (!info) {
+             return res
+                 .status(404)
+                 .json({ success: false, message: 'الطلب غير موجود' });
+         }
++        if (info.Status !== 'pending') {
++            return res.status(409).json({
++                success: false,
++                message: 'تم البت في هذا الطلب من قبل',
++            });
++        }
++        // الاعتماد لمدير فرع الطالب أو الأدمن فقط
++        if (deciderUserId) {
++            const scope = await resolveViewerScope(deciderUserId);
++            if (!scope || (!scope.all && scope.branchId !== info.BranchID)) {
++                return res.status(403).json({
++                    success: false,
++                    message:
++                        'هذا الطلب يخص فرعًا آخر — الاعتماد لمدير فرعه أو الأدمن',
++                });
++            }
++        }
++        const updReq = new sql.Request();
++        const upd = await updReq
++            .input('id', sql.Int, id)
++            .input('status', sql.VarChar(10), status)
++            .input('byName', sql.NVarChar(100), byName || '')
++            .query(`
++                UPDATE tbl_PermissionRequest
++                SET Status = @status, DecidedBy = @byName,
++                    DecidedAt = ${EGYPT_TS}
++                WHERE RequestID = @id AND Status = 'pending';
++            `);
++        const updatedCount = (upd.rowsAffected && upd.rowsAffected[0]) || 0;
+         if (updatedCount === 0) {
+             return res.status(409).json({
+                 success: false,
