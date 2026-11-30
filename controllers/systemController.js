@@ -87,6 +87,7 @@ const sendNotificationByRole = async (req, res) => {
             SELECT UserId, fcm_token, FullName
             FROM tbl_users 
             WHERE Role = @role
+              AND IsActive = 1
               AND fcm_token IS NOT NULL 
               AND fcm_token != ''
         `);
@@ -153,6 +154,7 @@ const getAllUsersForNotification = async (req, res) => {
         const result = await sql.query(`
             SELECT UserId, UserName, FullName, Role, fcm_token
             FROM tbl_users
+            WHERE IsActive = 1
             ORDER BY FullName ASC
         `);
         res.status(200).json({

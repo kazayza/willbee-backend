@@ -249,7 +249,7 @@ const sendNotificationToAll = async (req, res) => {
 
         const result = await request.query(`
             SELECT fcm_token FROM tbl_users 
-            WHERE fcm_token IS NOT NULL AND fcm_token != ''
+            WHERE IsActive = 1 AND fcm_token IS NOT NULL AND fcm_token != ''
         `);
 
         if (result.recordset.length === 0) {
