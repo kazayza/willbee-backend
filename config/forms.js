@@ -72,6 +72,6 @@ const FORMS = [
 ];
 
 // الأدوار المتاحة في النظام
-const ROLES = ['Admin', 'AccountantUser', 'PRUser', 'HRUser', 'AppUser'];
+const ROLES = ['Admin', 'Manager', 'AccountantUser', 'PRUser', 'HRUser', 'AppUser'];
 
 module.exports = { FORMS, ROLES };

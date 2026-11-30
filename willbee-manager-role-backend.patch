@@ -1,0 +1,12 @@
+diff --git a/config/forms.js b/config/forms.js
+index 346c60f..2fa3535 100644
+--- a/config/forms.js
++++ b/config/forms.js
+@@ -72,6 +72,6 @@ const FORMS = [
+ ];
+ 
+ // الأدوار المتاحة في النظام
+-const ROLES = ['Admin', 'AccountantUser', 'PRUser', 'HRUser', 'AppUser'];
++const ROLES = ['Admin', 'Manager', 'AccountantUser', 'PRUser', 'HRUser', 'AppUser'];
+ 
+ module.exports = { FORMS, ROLES };
