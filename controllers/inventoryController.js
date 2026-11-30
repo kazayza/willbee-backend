@@ -1,4 +1,5 @@
 const { sql } = require('../config/db');
+const stock = require('../utils/stock');
 
 // ═══════════════════════════════════════════════════════════════
 // 📦 المخازن — المرحلة 1: الأصناف ومتغيراتها + الجرد الافتتاحي
@@ -289,5 +290,210 @@ exports.getMovements = async (req, res) => {
         res.json(result.recordset);
     } catch (err) {
         res.status(500).json({ message: 'خطأ في جلب الحركات', error: err.message });
+    }
+};
+
+// ───────────────────────────────────────────────
+// 🎁 فحص «أول مرة مجانًا» (شانل بوك) لطفل وصنف
+// ───────────────────────────────────────────────
+exports.freeFirstCheck = async (req, res) => {
+    try {
+        const itemId = parseInt(req.query.itemId) || 0;
+        const childId = parseInt(req.query.childId) || 0;
+        const eligible = await stock.freeFirstEligible(null, itemId, childId);
+        res.json({ eligible });
+    } catch (err) {
+        res.status(500).json({ message: 'خطأ في الفحص', error: err.message });
+    }
+};
+
+// ───────────────────────────────────────────────
+// 🔁 التحويلات بين الفروع: إرسال (خصم فوري وحالة «في الطريق»)
+//    ثم استلام من الفرع المستلم بالعدد الواصل فعليًا.
+// ───────────────────────────────────────────────
+exports.createTransfer = async (req, res) => {
+    const { variantId, fromBranchId, toBranchId, qty, byName, notes } = req.body;
+    if (!variantId || !fromBranchId || !toBranchId || !qty || qty <= 0) {
+        return res.status(400).json({ message: 'بيانات التحويل ناقصة' });
+    }
+    if (fromBranchId === toBranchId) {
+        return res.status(400).json({ message: 'لا يمكن التحويل لنفس الفرع' });
+    }
+    const tx = new sql.Transaction();
+    try {
+        await tx.begin();
+        const bal = await stock.getBalance(tx, variantId, fromBranchId);
+        if (bal.Qty < qty) {
+            await tx.rollback();
+            return res.status(400).json({ message: `رصيد الفرع المرسل لا يكفي: المتاح ${bal.Qty} والمطلوب ${qty}` });
+        }
+        const r = new sql.Request(tx);
+        r.input('v', sql.Int, variantId);
+        r.input('from', sql.Int, fromBranchId);
+        r.input('to', sql.Int, toBranchId);
+        r.input('q', sql.Int, qty);
+        r.input('cost', sql.Decimal(18, 2), bal.LastCost || 0);
+        r.input('by', sql.NVarChar, byName || null);
+        r.input('notes', sql.NVarChar, notes || null);
+        const out = await r.query(`
+            INSERT INTO tbl_StockTransfer (VariantID, FromBranchID, ToBranchID, QtySent, UnitCost, SentBy, Notes, SentAt)
+            VALUES (@v, @from, @to, @q, @cost, @by, @notes, ${stock.EGYPT_TS});
+            SELECT SCOPE_IDENTITY() AS TransferID;
+        `);
+        const transferId = out.recordset[0].TransferID;
+        await stock.applyMovement(tx, {
+            variantId, branchId: fromBranchId, type: 'transfer_out', qtyChange: -qty,
+            refType: 'transfer', refId: transferId, notes: 'تحويل صادر', byName,
+        });
+        await tx.commit();
+        await auditLog('Add', 'tbl_StockTransfer', transferId, null, { variantId, fromBranchId, toBranchId, qty });
+        res.status(201).json({ transferId, message: 'تم إرسال التحويل — بانتظار استلام الفرع المستلم' });
+    } catch (err) {
+        try { await tx.rollback(); } catch (_) {}
+        res.status(err.httpStatus || 500).json({ message: 'خطأ في إنشاء التحويل', error: err.message });
+    }
+};
+
+exports.listTransfers = async (req, res) => {
+    try {
+        const r = new sql.Request();
+        r.input('b', sql.Int, req.query.branchId ? parseInt(req.query.branchId) : null);
+        r.input('st', sql.VarChar, req.query.status || null);
+        const result = await r.query(`
+            SELECT t.TransferID, t.VariantID, i.ItemName, v.VariantLabel,
+                   t.FromBranchID, fb.branchName AS FromBranchName,
+                   t.ToBranchID, tb.branchName AS ToBranchName,
+                   t.QtySent, t.QtyReceived, t.UnitCost, t.Status,
+                   t.SentBy, t.SentAt, t.ReceivedBy, t.ReceivedAt, t.Notes
+            FROM tbl_StockTransfer t
+            JOIN tbl_ItemVariant v ON v.VariantID = t.VariantID
+            JOIN tbl_Item i ON i.ItemID = v.ItemID
+            LEFT JOIN tbl_Branch fb ON fb.IDbranch = t.FromBranchID
+            LEFT JOIN tbl_Branch tb ON tb.IDbranch = t.ToBranchID
+            WHERE (@b IS NULL OR t.FromBranchID = @b OR t.ToBranchID = @b)
+              AND (@st IS NULL OR t.Status = @st)
+            ORDER BY t.TransferID DESC
+        `);
+        res.json(result.recordset);
+    } catch (err) {
+        res.status(500).json({ message: 'خطأ في جلب التحويلات', error: err.message });
+    }
+};
+
+exports.receiveTransfer = async (req, res) => {
+    const id = parseInt(req.params.id);
+    const { qtyReceived, byName } = req.body;
+    const tx = new sql.Transaction();
+    try {
+        await tx.begin();
+        const chk = new sql.Request(tx);
+        chk.input('id', sql.Int, id);
+        const cur = await chk.query(`SELECT * FROM tbl_StockTransfer WHERE TransferID=@id`);
+        const t = cur.recordset[0];
+        if (!t) { await tx.rollback(); return res.status(404).json({ message: 'التحويل غير موجود' }); }
+        if (t.Status !== 'sent') { await tx.rollback(); return res.status(400).json({ message: 'هذا التحويل تم استلامه من قبل' }); }
+        const received = Math.max(0, Math.min(parseInt(qtyReceived) || 0, t.QtySent));
+        if (received > 0) {
+            await stock.applyMovement(tx, {
+                variantId: t.VariantID, branchId: t.ToBranchID, type: 'transfer_in',
+                qtyChange: received, unitCost: t.UnitCost,
+                refType: 'transfer', refId: id, notes: 'استلام تحويل وارد', byName,
+            });
+        }
+        const u = new sql.Request(tx);
+        u.input('id', sql.Int, id);
+        u.input('qr', sql.Int, received);
+        u.input('by', sql.NVarChar, byName || null);
+        u.input('st', sql.VarChar, received === t.QtySent ? 'received' : 'received_short');
+        await u.query(`
+            UPDATE tbl_StockTransfer
+            SET QtyReceived=@qr, Status=@st, ReceivedBy=@by, ReceivedAt=${stock.EGYPT_TS}
+            WHERE TransferID=@id
+        `);
+        await tx.commit();
+        await auditLog('Update', 'tbl_StockTransfer', id, null, { received });
+        res.json({
+            message: received === t.QtySent
+                ? 'تم استلام التحويل كاملًا'
+                : `تم الاستلام بعجز ${t.QtySent - received} — موثّق للمراجعة`,
+        });
+    } catch (err) {
+        try { await tx.rollback(); } catch (_) {}
+        res.status(500).json({ message: 'خطأ في استلام التحويل', error: err.message });
+    }
+};
+
+// ───────────────────────────────────────────────
+// ⚖️ تسوية جرد: تثبيت العدد الفعلي بسبب واضح (حركة adjust بالفرق)
+// ───────────────────────────────────────────────
+exports.adjustStock = async (req, res) => {
+    const { branchId, variantId, countedQty, reason, byName } = req.body;
+    if (!branchId || !variantId || countedQty == null || !reason || !reason.trim()) {
+        return res.status(400).json({ message: 'الفرع والصنف والعدد والسبب كلها مطلوبة' });
+    }
+    const tx = new sql.Transaction();
+    try {
+        await tx.begin();
+        const bal = await stock.getBalance(tx, variantId, branchId);
+        const diff = countedQty - bal.Qty;
+        if (diff !== 0) {
+            await stock.applyMovement(tx, {
+                variantId, branchId, type: 'adjust', qtyChange: diff,
+                refType: 'adjust', notes: reason.trim(), byName,
+            });
+        }
+        await tx.commit();
+        await auditLog('Update', 'tbl_StockBalance', null, null, { branchId, variantId, from: bal.Qty, to: countedQty, reason });
+        res.json({ diff, message: diff === 0 ? 'العدد مطابق — لا توجد تسوية' : `تمت التسوية بفرق ${diff > 0 ? '+' : ''}${diff}` });
+    } catch (err) {
+        try { await tx.rollback(); } catch (_) {}
+        res.status(500).json({ message: 'خطأ في التسوية', error: err.message });
+    }
+};
+
+// ───────────────────────────────────────────────
+// 📈 تقارير: مبيعات الأصناف + حركات مستند (للتعبئة عند التعديل)
+// ───────────────────────────────────────────────
+exports.itemSalesReport = async (req, res) => {
+    try {
+        const r = new sql.Request();
+        r.input('from', sql.Date, req.query.from || null);
+        r.input('to', sql.Date, req.query.to || null);
+        r.input('b', sql.Int, req.query.branchId ? parseInt(req.query.branchId) : null);
+        const result = await r.query(`
+            SELECT i.ItemID, i.ItemName, v.VariantID, v.VariantLabel,
+                   SUM(ISNULL(d.Num, 0)) AS QtySold,
+                   SUM(d.incomeAmount) AS Revenue,
+                   COUNT(*) AS Operations,
+                   SUM(CASE WHEN d.incomeAmount = 0 THEN 1 ELSE 0 END) AS FreeOps
+            FROM tbl_incomeDetalis d
+            JOIN tbl_income h ON h.ID = d.IDincome
+            JOIN tbl_ItemVariant v ON v.VariantID = d.ItemVariantID
+            JOIN tbl_Item i ON i.ItemID = v.ItemID
+            WHERE d.ItemVariantID IS NOT NULL
+              AND (@from IS NULL OR h.incomeDate >= @from)
+              AND (@to IS NULL OR h.incomeDate < DATEADD(day, 1, @to))
+              AND (@b IS NULL OR d.incomBranchtxt = @b)
+            GROUP BY i.ItemID, i.ItemName, v.VariantID, v.VariantLabel
+            ORDER BY Revenue DESC
+        `);
+        res.json(result.recordset);
+    } catch (err) {
+        res.status(500).json({ message: 'خطأ في تقرير المبيعات', error: err.message });
+    }
+};
+
+exports.refMovements = async (req, res) => {
+    try {
+        const r = new sql.Request();
+        r.input('rt', sql.VarChar, req.query.refType || '');
+        r.input('rid', sql.Int, parseInt(req.query.refId) || 0);
+        const result = await r.query(`
+            SELECT MovementID, VariantID, BranchID, MovementType, QtyChange, UnitCost, Notes, CreatedAt
+            FROM tbl_StockMovement WHERE RefType=@rt AND RefID=@rid ORDER BY MovementID
+        `);
+        res.json(result.recordset);
+    } catch (err) {
+        res.status(500).json({ message: 'خطأ في جلب حركات المستند', error: err.message });
     }
 };

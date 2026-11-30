@@ -1,0 +1,862 @@
+diff --git a/config/forms.js b/config/forms.js
+index bc94be5..86011fb 100644
+--- a/config/forms.js
++++ b/config/forms.js
+@@ -72,6 +72,9 @@ const FORMS = [
+     { fname: 'frm_Items',             title: 'الأصناف',                    category: 'المخازن' },
+     { fname: 'frm_Stock',             title: 'المخزون الحالي',             category: 'المخازن' },
+     { fname: 'frm_OpeningStock',      title: 'الجرد الافتتاحي',            category: 'المخازن' },
++    { fname: 'frm_StockTransfers',    title: 'تحويلات المخزون',            category: 'المخازن' },
++    { fname: 'frm_StockCount',        title: 'الجرد والتسوية',             category: 'المخازن' },
++    { fname: 'frm_InventoryReports',  title: 'تقارير المخزون',             category: 'المخازن' },
+     { fname: 'frm_salesPolo',         title: 'مبيعات التيشيرتات',          category: 'الإعدادات' },
+ ];
+ 
+diff --git a/controllers/expenseController.js b/controllers/expenseController.js
+index bdc433a..ae2cbb2 100644
+--- a/controllers/expenseController.js
++++ b/controllers/expenseController.js
+@@ -1,4 +1,5 @@
+ const { sql } = require('../config/db');
++const stock = require('../utils/stock');
+ const { createAndPushNotification } = require('./notificationController'); // 👈 استيراد الإشعارات
+ 
+ // ═══════════════════════════════════════════════════════════════
+@@ -80,7 +81,7 @@ const getBranches = async (req, res) => {
+ 
+ // ===== 4. إضافة مصروف (مع إشعار) =====
+ const addExpense = async (req, res) => {
+-    const { amount, byan, date, user, kindId, branchId, addTime } = req.body;
++    const { amount, byan, date, user, kindId, branchId, addTime, stockIn } = req.body; // stockIn: شراء بضاعة اختياري {variantId, qty, unitCost, branchId}
+ 
+     const transaction = new sql.Transaction();
+ 
+@@ -117,6 +118,18 @@ const addExpense = async (req, res) => {
+             (@expID, @amount, @byan, @kind, @branch)
+         `);
+ 
++        // 📦 شراء بضاعة: إدخال للمخزون داخل نفس المعاملة
++        if (stockIn && stockIn.variantId && stockIn.qty > 0) {
++            await stock.applyPurchase(transaction, {
++                expenseId: newExpenseID,
++                variantId: stockIn.variantId,
++                branchId: stockIn.branchId || branchId,
++                qty: stockIn.qty,
++                unitCost: stockIn.unitCost,
++                byName: user,
++            });
++        }
++
+         await transaction.commit();
+ 
+         // 🔔 إرسال الإشعار
+@@ -133,20 +146,31 @@ const addExpense = async (req, res) => {
+     } catch (err) {
+         await transaction.rollback();
+         console.error('Add Expense Error:', err);
+-        res.status(500).json({ message: 'Failed to add expense', error: err.message });
++        res.status(err.httpStatus || 500).json({ message: err.httpStatus ? err.message : 'Failed to add expense', error: err.message });
+     }
+ };
+ 
+ // ===== 5. تعديل مصروف (مع إشعار) =====
+ const updateExpense = async (req, res) => {
+     const { id } = req.params;
+-    const { amount, byan, date, kindId, branchId, user, editTime } = req.body;
++    const { amount, byan, date, kindId, branchId, user, editTime, stockIn } = req.body;
+ 
+     const transaction = new sql.Transaction();
+ 
+     try {
+         await transaction.begin();
+ 
++        // 📦 وضع الحفاظ: تعديل بلا حقل مخزون يبقي أثر الشراء كما هو
++        const hasStockField = stockIn !== undefined;
++        let preservedPurchase = null;
++        if (!hasStockField) {
++            const rows = await stock.getRefMovements(transaction, 'expense', parseInt(id));
++            preservedPurchase = rows.find(r => r.netQty > 0) || null;
++        }
++
++        // 📦 عكس أثر الشراء القديم أولًا
++        await stock.reverseRef(transaction, { refType: 'expense', refId: parseInt(id), byName: user });
++
+         const requestHead = new sql.Request(transaction);
+         requestHead.input('id', sql.Int, parseInt(id));
+         requestHead.input('date', sql.DateTime, date ? new Date(date) : new Date());
+@@ -172,6 +196,27 @@ const updateExpense = async (req, res) => {
+             WHERE IDExpense = @expID
+         `);
+ 
++        // 📦 إعادة تطبيق الشراء: الجديد إن ذُكر، أو المحفوظ كما هو
++        if (hasStockField && stockIn && stockIn.variantId && stockIn.qty > 0) {
++            await stock.applyPurchase(transaction, {
++                expenseId: parseInt(id),
++                variantId: stockIn.variantId,
++                branchId: stockIn.branchId || branchId,
++                qty: stockIn.qty,
++                unitCost: stockIn.unitCost,
++                byName: user,
++            });
++        } else if (!hasStockField && preservedPurchase) {
++            await stock.applyPurchase(transaction, {
++                expenseId: parseInt(id),
++                variantId: preservedPurchase.VariantID,
++                branchId: preservedPurchase.BranchID,
++                qty: preservedPurchase.netQty,
++                unitCost: preservedPurchase.unitCost,
++                byName: user,
++            });
++        }
++
+         await transaction.commit();
+ 
+         // 🔔 إرسال الإشعار
+@@ -188,7 +233,7 @@ const updateExpense = async (req, res) => {
+     } catch (err) {
+         await transaction.rollback();
+         console.error('Update Expense Error:', err);
+-        res.status(500).json({ message: 'Failed to update expense', error: err.message });
++        res.status(err.httpStatus || 500).json({ message: err.httpStatus ? err.message : 'Failed to update expense', error: err.message });
+     }
+ };
+ 
+@@ -201,6 +246,9 @@ const deleteExpense = async (req, res) => {
+     try {
+         await transaction.begin();
+ 
++        // 📦 عكس أثر الشراء قبل الحذف (تخرج البضاعة من المخزون)
++        await stock.reverseRef(transaction, { refType: 'expense', refId: parseInt(id), byName: 'حذف مصروف' });
++
+         // 🔍 جلب البيانات قبل الحذف (عشان الإشعار)
+         const getDataRequest = new sql.Request(transaction);
+         getDataRequest.input('id', sql.Int, parseInt(id));
+diff --git a/controllers/incomeController.js b/controllers/incomeController.js
+index 7462698..7545090 100644
+--- a/controllers/incomeController.js
++++ b/controllers/incomeController.js
+@@ -1,4 +1,5 @@
+ const { sql } = require('../config/db');
++const stock = require('../utils/stock');
+ const { createAndPushNotification } = require('./notificationController');
+ 
+ // ═══════════════════════════════════════════════════════════════
+@@ -90,8 +91,12 @@ const addIncome = async (req, res) => {
+         kindId,   // نوع الإيراد
+         branchId, // الفرع
+         childId,  // الطفل (مهم جداً)
+-        receiptNo // رقم الإيصال الورقي (اختياري)
++        receiptNo, // رقم الإيصال الورقي (اختياري)
++        variantId, // 📦 متغير الصنف المباع (اختياري — لربط المخزون)
++        qty        // 📦 الكمية المباعة
+     } = req.body;
++    let effectiveAmount = amount;
++    let freeApplied = false;
+ 
+     const transaction = new sql.Transaction();
+ 
+@@ -112,30 +117,54 @@ const addIncome = async (req, res) => {
+ 
+         const newIncomeID = headResult.recordset[0].ID;
+ 
++        // 📦 ربط المخزون: التحقق من الصنف وقاعدة أول مرة مجانًا قبل التفاصيل
++        let saleVariant = null;
++        if (variantId && qty > 0) {
++            saleVariant = await stock.getVariantItem(transaction, variantId);
++            if (!saleVariant) throw Object.assign(new Error('متغير الصنف غير موجود'), { httpStatus: 400 });
++            if (saleVariant.IncomeKindID !== kindId) {
++                throw Object.assign(new Error(`الصنف «${saleVariant.ItemName}» غير مرتبط بنوع الإيراد المختار`), { httpStatus: 400 });
++            }
++            if (await stock.freeFirstEligible(transaction, saleVariant.ItemID, childId)) {
++                effectiveAmount = 0;
++                freeApplied = true;
++            }
++        }
++
+         // 2️⃣ تسجيل التفاصيل (وربطها بالطفل)
+         const requestDetail = new sql.Request(transaction);
+         requestDetail.input('incID', sql.Int, newIncomeID);
+-        requestDetail.input('amount', sql.Decimal(10, 2), amount);
++        requestDetail.input('amount', sql.Decimal(10, 2), effectiveAmount);
+         requestDetail.input('kind', sql.SmallInt, kindId);
+         requestDetail.input('branch', sql.SmallInt, branchId);
+         requestDetail.input('child', sql.Int, childId); // هنا الربط بالطفل
+         requestDetail.input('receipt', sql.VarChar, receiptNo);
+         requestDetail.input('notes', sql.VarChar, notes);
++        requestDetail.input('num', sql.SmallInt, saleVariant ? qty : null);
++        requestDetail.input('variant', sql.Int, saleVariant ? variantId : null);
+ 
+         await requestDetail.query(`
+             INSERT INTO tbl_incomeDetalis 
+-            (IDincome, incomeAmount, incomeKind, incomBranchtxt, child_ID, ReceiptNumber, Notes)
++            (IDincome, incomeAmount, incomeKind, incomBranchtxt, child_ID, ReceiptNumber, Notes, Num, ItemVariantID)
+             VALUES 
+-            (@incID, @amount, @kind, @branch, @child, @receipt, @notes)
++            (@incID, @amount, @kind, @branch, @child, @receipt, @notes, @num, @variant)
+         `);
+ 
++        // 📦 خصم المخزون (يرفض ما فوق المتاح ويلغي العملية كلها)
++        if (saleVariant) {
++            await stock.applySale(transaction, {
++                incomeId: newIncomeID, variantId, branchId, qty,
++                childId, byName: user, expectedKindId: kindId, free: freeApplied,
++            });
++        }
++
+         await transaction.commit();
+-        res.status(201).json({ message: 'تم تحصيل المبلغ بنجاح ✅', id: newIncomeID });
++        res.status(201).json({ message: 'تم تحصيل المبلغ بنجاح ✅', id: newIncomeID, freeApplied });
+ 
+     } catch (err) {
+         await transaction.rollback();
+         console.error(err);
+-        res.status(500).json({ message: 'فشلت عملية التحصيل', error: err.message });
++        res.status(err.httpStatus || 500).json({ message: err.httpStatus ? err.message : 'فشلت عملية التحصيل', error: err.message });
+     }
+ };
+ 
+@@ -294,15 +323,16 @@ await notifyAdminsAndAccountants(
+         res.status(201).json({ 
+             success: true,
+             message: 'تم تحصيل المبلغ بنجاح ✅', 
+-            id: newIncomeID 
++            id: newIncomeID,
++            freeApplied
+         });
+ 
+     } catch (err) {
+         await transaction.rollback();
+         console.error(err);
+-        res.status(500).json({ 
++        res.status(err.httpStatus || 500).json({ 
+             success: false,
+-            message: 'فشلت عملية التحصيل', 
++            message: err.httpStatus ? err.message : 'فشلت عملية التحصيل', 
+             error: err.message 
+         });
+     }
+@@ -433,8 +463,12 @@ const addGeneralIncome = async (req, res) => {
+         notes,
+         userAdd,
+         addTime,
+-        payDate
++        payDate,
++        variantId, // 📦 متغير الصنف المباع (اختياري)
++        qty        // 📦 الكمية
+     } = req.body;
++    let effectiveAmount = amount;
++    let freeApplied = false;
+ 
+     if (!amount || isNaN(amount) || Number(amount) <= 0) {
+         return res.status(400).json({ success: false, message: 'مبلغ غير صحيح' });
+@@ -460,10 +494,24 @@ const addGeneralIncome = async (req, res) => {
+ 
+         const newIncomeID = headResult.recordset[0].ID;
+ 
++        // 📦 ربط المخزون: التحقق وقاعدة أول مرة مجانًا
++        let saleVariant = null;
++        if (variantId && qty > 0) {
++            saleVariant = await stock.getVariantItem(transaction, variantId);
++            if (!saleVariant) throw Object.assign(new Error('متغير الصنف غير موجود'), { httpStatus: 400 });
++            if (saleVariant.IncomeKindID !== kindId) {
++                throw Object.assign(new Error(`الصنف «${saleVariant.ItemName}» غير مرتبط بنوع الإيراد المختار`), { httpStatus: 400 });
++            }
++            if (await stock.freeFirstEligible(transaction, saleVariant.ItemID, childId)) {
++                effectiveAmount = 0;
++                freeApplied = true;
++            }
++        }
++
+         // 2️⃣ تسجيل التفاصيل في tbl_incomeDetalis
+         const requestDetail = new sql.Request(transaction);
+         requestDetail.input('incID', sql.Int, newIncomeID);
+-        requestDetail.input('amount', sql.Decimal(10, 2), amount);
++        requestDetail.input('amount', sql.Decimal(10, 2), effectiveAmount);
+         requestDetail.input('kind', sql.SmallInt, kindId);
+         requestDetail.input('branch', sql.SmallInt, branchId);
+         requestDetail.input('child', sql.Int, childId);
+@@ -471,14 +519,24 @@ const addGeneralIncome = async (req, res) => {
+         requestDetail.input('receipt', sql.VarChar, receiptNo);
+         requestDetail.input('notes', sql.VarChar, notes);
+         requestDetail.input('datePay', sql.Date, payDate);
++        requestDetail.input('num', sql.SmallInt, saleVariant ? qty : null);
++        requestDetail.input('variant', sql.Int, saleVariant ? variantId : null);
+ 
+         await requestDetail.query(`
+             INSERT INTO tbl_incomeDetalis 
+-            (IDincome, incomeAmount, incomeKind, incomBranchtxt, child_ID, incomeSessiontxt, ReceiptNumber, Notes, date_Pay)
++            (IDincome, incomeAmount, incomeKind, incomBranchtxt, child_ID, incomeSessiontxt, ReceiptNumber, Notes, date_Pay, Num, ItemVariantID)
+             VALUES 
+-            (@incID, @amount, @kind, @branch, @child, @session, @receipt, @notes, @datePay)
++            (@incID, @amount, @kind, @branch, @child, @session, @receipt, @notes, @datePay, @num, @variant)
+         `);
+ 
++        // 📦 خصم المخزون
++        if (saleVariant) {
++            await stock.applySale(transaction, {
++                incomeId: newIncomeID, variantId, branchId, qty,
++                childId, byName: userAdd, expectedKindId: kindId, free: freeApplied,
++            });
++        }
++
+         await transaction.commit();
+         // 🔍 جلب اسم الطفل للإشعار
+ let childName = 'طفل';
+@@ -674,6 +732,8 @@ const getIncomeById = async (req, res) => {
+                 b.IDbranch as BranchId,
+                 b.branchName,
+                 d.ID as DetailId,
++                d.Num,
++                d.ItemVariantID,
+                 d.incomeAmount, 
+                 d.ReceiptNumber,
+                 d.Notes,
+@@ -715,14 +775,55 @@ const updateIncome = async (req, res) => {
+         notes,
+         payDate,
+         useredit,
+-        editTime
++        editTime,
++        variantId, // 📦 متغير الصنف (اختياري)
++        qty        // 📦 الكمية
+     } = req.body;
++    let effectiveAmount = amount;
++    let freeApplied = false;
+ 
+     const transaction = new sql.Transaction();
+ 
+     try {
+         await transaction.begin();
+ 
++        // 📦 وضع الحفاظ: تعديل لا يذكر المخزون (شاشة المراجعة) يبقي أثر البيع كما هو
++        const hasStockFields = variantId !== undefined;
++        let preservedSale = null;
++        if (!hasStockFields) {
++            const rows = await stock.getRefMovements(transaction, 'income', parseInt(id));
++            preservedSale = rows.find(r => r.netQty < 0) || null;
++        }
++
++        // 📦 عكس أثر المخزون القديم أولًا (حركات معاكسة للصافي)
++        await stock.reverseRef(transaction, { refType: 'income', refId: parseInt(id), byName: useredit });
++
++        // 📦 التحقق من البيع الجديد وقاعدة أول مرة مجانًا (بعد العكس)
++        let saleVariant = null;
++        let effVariantId = null;
++        let effQty = null;
++        if (hasStockFields && variantId && qty > 0) {
++            saleVariant = await stock.getVariantItem(transaction, variantId);
++            if (!saleVariant) throw Object.assign(new Error('متغير الصنف غير موجود'), { httpStatus: 400 });
++            if (saleVariant.IncomeKindID !== kindId) {
++                throw Object.assign(new Error(`الصنف «${saleVariant.ItemName}» غير مرتبط بنوع الإيراد المختار`), { httpStatus: 400 });
++            }
++            if (await stock.freeFirstEligible(transaction, saleVariant.ItemID, childId)) {
++                effectiveAmount = 0;
++                freeApplied = true;
++            }
++            effVariantId = variantId;
++            effQty = qty;
++        } else if (!hasStockFields && preservedSale) {
++            // إعادة تطبيق نفس البيع إن بقي النوع مرتبطًا — وإلا يُفك الربط ويعود الرصيد
++            const vi = await stock.getVariantItem(transaction, preservedSale.VariantID);
++            if (vi && vi.IncomeKindID === kindId) {
++                saleVariant = vi;
++                effVariantId = preservedSale.VariantID;
++                effQty = Math.abs(preservedSale.netQty);
++            }
++        }
++
+         // 1️⃣ تحديث رأس الإيصال
+         const requestHead = new sql.Request(transaction);
+         requestHead.input('id', sql.Int, id);
+@@ -744,7 +845,7 @@ const updateIncome = async (req, res) => {
+         // 2️⃣ تحديث التفاصيل
+         const requestDetail = new sql.Request(transaction);
+         requestDetail.input('incId', sql.Int, id);
+-        requestDetail.input('amount', sql.Decimal(10, 2), amount);
++        requestDetail.input('amount', sql.Decimal(10, 2), effectiveAmount);
+         requestDetail.input('kind', sql.SmallInt, kindId);
+         requestDetail.input('branch', sql.SmallInt, branchId);
+         requestDetail.input('child', sql.Int, childId);
+@@ -752,6 +853,8 @@ const updateIncome = async (req, res) => {
+         requestDetail.input('receipt', sql.VarChar, receiptNo);
+         requestDetail.input('notes', sql.VarChar, notes);
+         requestDetail.input('datePay', sql.Date, payDate);
++        requestDetail.input('num', sql.SmallInt, saleVariant ? effQty : null);
++        requestDetail.input('variant', sql.Int, saleVariant ? effVariantId : null);
+ 
+         await requestDetail.query(`
+             UPDATE tbl_incomeDetalis 
+@@ -762,10 +865,20 @@ const updateIncome = async (req, res) => {
+                 incomeSessiontxt = @session,
+                 ReceiptNumber = @receipt,
+                 Notes = @notes,
+-                date_Pay = @datePay
++                date_Pay = @datePay,
++                Num = @num,
++                ItemVariantID = @variant
+             WHERE IDincome = @incId
+         `);
+ 
++        // 📦 تطبيق خصم المخزون الجديد
++        if (saleVariant) {
++            await stock.applySale(transaction, {
++                incomeId: parseInt(id), variantId: effVariantId, branchId, qty: effQty,
++                childId, byName: useredit, expectedKindId: kindId, free: freeApplied,
++            });
++        }
++
+         await transaction.commit();
+          // 🔍 جلب اسم الطفل للإشعار
+         let childName = 'طفل';
+@@ -787,12 +900,12 @@ await notifyAdminsAndAccountants(
+     'income',
+     parseInt(id)
+ );
+-        res.status(200).json({ success: true, message: 'تم تعديل الإيراد بنجاح ✅' });
++        res.status(200).json({ success: true, message: 'تم تعديل الإيراد بنجاح ✅', freeApplied });
+ 
+     } catch (err) {
+         await transaction.rollback();
+         console.error(err);
+-        res.status(500).json({ success: false, message: 'فشل تعديل الإيراد', error: err.message });
++        res.status(err.httpStatus || 500).json({ success: false, message: err.httpStatus ? err.message : 'فشل تعديل الإيراد', error: err.message });
+     }
+ };
+ 
+@@ -807,6 +920,9 @@ const deleteIncome = async (req, res) => {
+     try {
+         await transaction.begin();
+ 
++        // 📦 عكس أثر المخزون قبل الحذف (يعود الرصيد كما كان)
++        await stock.reverseRef(transaction, { refType: 'income', refId: parseInt(id), byName: 'حذف إيراد' });
++
+         // 🔍 جلب بيانات الإيراد قبل الحذف (للإشعار)
+         const getDataRequest = new sql.Request(transaction);
+         getDataRequest.input('id', sql.Int, id);
+diff --git a/controllers/inventoryController.js b/controllers/inventoryController.js
+index 68342b1..f139500 100644
+--- a/controllers/inventoryController.js
++++ b/controllers/inventoryController.js
+@@ -1,4 +1,5 @@
+ const { sql } = require('../config/db');
++const stock = require('../utils/stock');
+ 
+ // ═══════════════════════════════════════════════════════════════
+ // 📦 المخازن — المرحلة 1: الأصناف ومتغيراتها + الجرد الافتتاحي
+@@ -291,3 +292,208 @@ exports.getMovements = async (req, res) => {
+         res.status(500).json({ message: 'خطأ في جلب الحركات', error: err.message });
+     }
+ };
++
++// ───────────────────────────────────────────────
++// 🎁 فحص «أول مرة مجانًا» (شانل بوك) لطفل وصنف
++// ───────────────────────────────────────────────
++exports.freeFirstCheck = async (req, res) => {
++    try {
++        const itemId = parseInt(req.query.itemId) || 0;
++        const childId = parseInt(req.query.childId) || 0;
++        const eligible = await stock.freeFirstEligible(null, itemId, childId);
++        res.json({ eligible });
++    } catch (err) {
++        res.status(500).json({ message: 'خطأ في الفحص', error: err.message });
++    }
++};
++
++// ───────────────────────────────────────────────
++// 🔁 التحويلات بين الفروع: إرسال (خصم فوري وحالة «في الطريق»)
++//    ثم استلام من الفرع المستلم بالعدد الواصل فعليًا.
++// ───────────────────────────────────────────────
++exports.createTransfer = async (req, res) => {
++    const { variantId, fromBranchId, toBranchId, qty, byName, notes } = req.body;
++    if (!variantId || !fromBranchId || !toBranchId || !qty || qty <= 0) {
++        return res.status(400).json({ message: 'بيانات التحويل ناقصة' });
++    }
++    if (fromBranchId === toBranchId) {
++        return res.status(400).json({ message: 'لا يمكن التحويل لنفس الفرع' });
++    }
++    const tx = new sql.Transaction();
++    try {
++        await tx.begin();
++        const bal = await stock.getBalance(tx, variantId, fromBranchId);
++        if (bal.Qty < qty) {
++            await tx.rollback();
++            return res.status(400).json({ message: `رصيد الفرع المرسل لا يكفي: المتاح ${bal.Qty} والمطلوب ${qty}` });
++        }
++        const r = new sql.Request(tx);
++        r.input('v', sql.Int, variantId);
++        r.input('from', sql.Int, fromBranchId);
++        r.input('to', sql.Int, toBranchId);
++        r.input('q', sql.Int, qty);
++        r.input('cost', sql.Decimal(18, 2), bal.LastCost || 0);
++        r.input('by', sql.NVarChar, byName || null);
++        r.input('notes', sql.NVarChar, notes || null);
++        const out = await r.query(`
++            INSERT INTO tbl_StockTransfer (VariantID, FromBranchID, ToBranchID, QtySent, UnitCost, SentBy, Notes, SentAt)
++            VALUES (@v, @from, @to, @q, @cost, @by, @notes, ${stock.EGYPT_TS});
++            SELECT SCOPE_IDENTITY() AS TransferID;
++        `);
++        const transferId = out.recordset[0].TransferID;
++        await stock.applyMovement(tx, {
++            variantId, branchId: fromBranchId, type: 'transfer_out', qtyChange: -qty,
++            refType: 'transfer', refId: transferId, notes: 'تحويل صادر', byName,
++        });
++        await tx.commit();
++        await auditLog('Add', 'tbl_StockTransfer', transferId, null, { variantId, fromBranchId, toBranchId, qty });
++        res.status(201).json({ transferId, message: 'تم إرسال التحويل — بانتظار استلام الفرع المستلم' });
++    } catch (err) {
++        try { await tx.rollback(); } catch (_) {}
++        res.status(err.httpStatus || 500).json({ message: 'خطأ في إنشاء التحويل', error: err.message });
++    }
++};
++
++exports.listTransfers = async (req, res) => {
++    try {
++        const r = new sql.Request();
++        r.input('b', sql.Int, req.query.branchId ? parseInt(req.query.branchId) : null);
++        r.input('st', sql.VarChar, req.query.status || null);
++        const result = await r.query(`
++            SELECT t.TransferID, t.VariantID, i.ItemName, v.VariantLabel,
++                   t.FromBranchID, fb.branchName AS FromBranchName,
++                   t.ToBranchID, tb.branchName AS ToBranchName,
++                   t.QtySent, t.QtyReceived, t.UnitCost, t.Status,
++                   t.SentBy, t.SentAt, t.ReceivedBy, t.ReceivedAt, t.Notes
++            FROM tbl_StockTransfer t
++            JOIN tbl_ItemVariant v ON v.VariantID = t.VariantID
++            JOIN tbl_Item i ON i.ItemID = v.ItemID
++            LEFT JOIN tbl_Branch fb ON fb.IDbranch = t.FromBranchID
++            LEFT JOIN tbl_Branch tb ON tb.IDbranch = t.ToBranchID
++            WHERE (@b IS NULL OR t.FromBranchID = @b OR t.ToBranchID = @b)
++              AND (@st IS NULL OR t.Status = @st)
++            ORDER BY t.TransferID DESC
++        `);
++        res.json(result.recordset);
++    } catch (err) {
++        res.status(500).json({ message: 'خطأ في جلب التحويلات', error: err.message });
++    }
++};
++
++exports.receiveTransfer = async (req, res) => {
++    const id = parseInt(req.params.id);
++    const { qtyReceived, byName } = req.body;
++    const tx = new sql.Transaction();
++    try {
++        await tx.begin();
++        const chk = new sql.Request(tx);
++        chk.input('id', sql.Int, id);
++        const cur = await chk.query(`SELECT * FROM tbl_StockTransfer WHERE TransferID=@id`);
++        const t = cur.recordset[0];
++        if (!t) { await tx.rollback(); return res.status(404).json({ message: 'التحويل غير موجود' }); }
++        if (t.Status !== 'sent') { await tx.rollback(); return res.status(400).json({ message: 'هذا التحويل تم استلامه من قبل' }); }
++        const received = Math.max(0, Math.min(parseInt(qtyReceived) || 0, t.QtySent));
++        if (received > 0) {
++            await stock.applyMovement(tx, {
++                variantId: t.VariantID, branchId: t.ToBranchID, type: 'transfer_in',
++                qtyChange: received, unitCost: t.UnitCost,
++                refType: 'transfer', refId: id, notes: 'استلام تحويل وارد', byName,
++            });
++        }
++        const u = new sql.Request(tx);
++        u.input('id', sql.Int, id);
++        u.input('qr', sql.Int, received);
++        u.input('by', sql.NVarChar, byName || null);
++        u.input('st', sql.VarChar, received === t.QtySent ? 'received' : 'received_short');
++        await u.query(`
++            UPDATE tbl_StockTransfer
++            SET QtyReceived=@qr, Status=@st, ReceivedBy=@by, ReceivedAt=${stock.EGYPT_TS}
++            WHERE TransferID=@id
++        `);
++        await tx.commit();
++        await auditLog('Update', 'tbl_StockTransfer', id, null, { received });
++        res.json({
++            message: received === t.QtySent
++                ? 'تم استلام التحويل كاملًا'
++                : `تم الاستلام بعجز ${t.QtySent - received} — موثّق للمراجعة`,
++        });
++    } catch (err) {
++        try { await tx.rollback(); } catch (_) {}
++        res.status(500).json({ message: 'خطأ في استلام التحويل', error: err.message });
++    }
++};
++
++// ───────────────────────────────────────────────
++// ⚖️ تسوية جرد: تثبيت العدد الفعلي بسبب واضح (حركة adjust بالفرق)
++// ───────────────────────────────────────────────
++exports.adjustStock = async (req, res) => {
++    const { branchId, variantId, countedQty, reason, byName } = req.body;
++    if (!branchId || !variantId || countedQty == null || !reason || !reason.trim()) {
++        return res.status(400).json({ message: 'الفرع والصنف والعدد والسبب كلها مطلوبة' });
++    }
++    const tx = new sql.Transaction();
++    try {
++        await tx.begin();
++        const bal = await stock.getBalance(tx, variantId, branchId);
++        const diff = countedQty - bal.Qty;
++        if (diff !== 0) {
++            await stock.applyMovement(tx, {
++                variantId, branchId, type: 'adjust', qtyChange: diff,
++                refType: 'adjust', notes: reason.trim(), byName,
++            });
++        }
++        await tx.commit();
++        await auditLog('Update', 'tbl_StockBalance', null, null, { branchId, variantId, from: bal.Qty, to: countedQty, reason });
++        res.json({ diff, message: diff === 0 ? 'العدد مطابق — لا توجد تسوية' : `تمت التسوية بفرق ${diff > 0 ? '+' : ''}${diff}` });
++    } catch (err) {
++        try { await tx.rollback(); } catch (_) {}
++        res.status(500).json({ message: 'خطأ في التسوية', error: err.message });
++    }
++};
++
++// ───────────────────────────────────────────────
++// 📈 تقارير: مبيعات الأصناف + حركات مستند (للتعبئة عند التعديل)
++// ───────────────────────────────────────────────
++exports.itemSalesReport = async (req, res) => {
++    try {
++        const r = new sql.Request();
++        r.input('from', sql.Date, req.query.from || null);
++        r.input('to', sql.Date, req.query.to || null);
++        r.input('b', sql.Int, req.query.branchId ? parseInt(req.query.branchId) : null);
++        const result = await r.query(`
++            SELECT i.ItemID, i.ItemName, v.VariantID, v.VariantLabel,
++                   SUM(ISNULL(d.Num, 0)) AS QtySold,
++                   SUM(d.incomeAmount) AS Revenue,
++                   COUNT(*) AS Operations,
++                   SUM(CASE WHEN d.incomeAmount = 0 THEN 1 ELSE 0 END) AS FreeOps
++            FROM tbl_incomeDetalis d
++            JOIN tbl_income h ON h.ID = d.IDincome
++            JOIN tbl_ItemVariant v ON v.VariantID = d.ItemVariantID
++            JOIN tbl_Item i ON i.ItemID = v.ItemID
++            WHERE d.ItemVariantID IS NOT NULL
++              AND (@from IS NULL OR h.incomeDate >= @from)
++              AND (@to IS NULL OR h.incomeDate < DATEADD(day, 1, @to))
++              AND (@b IS NULL OR d.incomBranchtxt = @b)
++            GROUP BY i.ItemID, i.ItemName, v.VariantID, v.VariantLabel
++            ORDER BY Revenue DESC
++        `);
++        res.json(result.recordset);
++    } catch (err) {
++        res.status(500).json({ message: 'خطأ في تقرير المبيعات', error: err.message });
++    }
++};
++
++exports.refMovements = async (req, res) => {
++    try {
++        const r = new sql.Request();
++        r.input('rt', sql.VarChar, req.query.refType || '');
++        r.input('rid', sql.Int, parseInt(req.query.refId) || 0);
++        const result = await r.query(`
++            SELECT MovementID, VariantID, BranchID, MovementType, QtyChange, UnitCost, Notes, CreatedAt
++            FROM tbl_StockMovement WHERE RefType=@rt AND RefID=@rid ORDER BY MovementID
++        `);
++        res.json(result.recordset);
++    } catch (err) {
++        res.status(500).json({ message: 'خطأ في جلب حركات المستند', error: err.message });
++    }
++};
+diff --git a/routes/inventoryRoutes.js b/routes/inventoryRoutes.js
+index cda3c7d..f35d812 100644
+--- a/routes/inventoryRoutes.js
++++ b/routes/inventoryRoutes.js
+@@ -14,5 +14,14 @@ router.put('/variants/:id', inventoryController.updateVariant);
+ router.get('/stock', inventoryController.getStock);
+ router.post('/opening', inventoryController.postOpening);
+ router.get('/movements', inventoryController.getMovements);
++router.get('/free-first', inventoryController.freeFirstCheck);
++router.get('/ref-movements', inventoryController.refMovements);
++
++// 🔁 التحويلات والتسويات والتقارير
++router.post('/transfers', inventoryController.createTransfer);
++router.get('/transfers', inventoryController.listTransfers);
++router.post('/transfers/:id/receive', inventoryController.receiveTransfer);
++router.post('/adjust', inventoryController.adjustStock);
++router.get('/reports/item-sales', inventoryController.itemSalesReport);
+ 
+ module.exports = router;
+diff --git a/utils/stock.js b/utils/stock.js
+new file mode 100644
+index 0000000..bb86f1b
+--- /dev/null
++++ b/utils/stock.js
+@@ -0,0 +1,183 @@
++const { sql } = require('../config/db');
++
++// ═══════════════════════════════════════════════════════════════
++// 📦 وحدة المخزون المشتركة — تستخدمها الإيرادات (بيع) والمصروفات
++//    (شراء) والتحويلات والتسويات. كل العمليات داخل معاملة المستدعي
++//    (يمرّر tx) فتنجح كلها أو تتراجع كلها.
++//    القاعدة: دفتر الحركات لا يُحذف ولا يُعدّل — التصحيح بحركة
++//    معاكسة (sale_return / purchase_return)، والعكس Idempotent:
++//    يُعكَس الصافي فقط، فتكراره لا يضاعف الأثر.
++// ═══════════════════════════════════════════════════════════════
++
++const EGYPT_TS =
++    "GETUTCDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Egypt Standard Time'";
++
++function req(tx) {
++    // tx قد تكون null عند الفحص خارج معاملة (فحص أول مرة مجانًا)
++    return tx ? new sql.Request(tx) : new sql.Request();
++}
++
++async function getVariantItem(tx, variantId) {
++    const r = req(tx);
++    r.input('v', sql.Int, variantId);
++    const res = await r.query(`
++        SELECT v.VariantID, v.VariantLabel, v.IsActive AS VariantActive,
++               i.ItemID, i.ItemName, i.IncomeKindID, i.FreeFirstPerChild, i.IsActive AS ItemActive
++        FROM tbl_ItemVariant v
++        JOIN tbl_Item i ON i.ItemID = v.ItemID
++        WHERE v.VariantID = @v
++    `);
++    return res.recordset[0] || null;
++}
++
++async function getBalance(tx, variantId, branchId) {
++    const r = req(tx);
++    r.input('v', sql.Int, variantId);
++    r.input('b', sql.Int, branchId);
++    const res = await r.query(`
++        SELECT Qty, LastCost FROM tbl_StockBalance WHERE VariantID=@v AND BranchID=@b
++    `);
++    return res.recordset[0] || { Qty: 0, LastCost: 0 };
++}
++
++/// كتابة حركة + تحديث الرصيد (LastCost يُحدّث عند الدخول بتكلفة)
++async function applyMovement(tx, m) {
++    const r = req(tx);
++    r.input('v', sql.Int, m.variantId);
++    r.input('b', sql.Int, m.branchId);
++    r.input('type', sql.VarChar, m.type);
++    r.input('q', sql.Int, m.qtyChange);
++    r.input('cost', sql.Decimal(18, 2), m.unitCost ?? null);
++    r.input('rt', sql.VarChar, m.refType ?? null);
++    r.input('rid', sql.Int, m.refId ?? null);
++    r.input('child', sql.Int, m.childId ?? null);
++    r.input('notes', sql.NVarChar, m.notes ?? null);
++    r.input('by', sql.NVarChar, m.byName ?? null);
++    await r.query(`
++        INSERT INTO tbl_StockMovement
++            (VariantID, BranchID, MovementType, QtyChange, UnitCost, RefType, RefID, ChildID, Notes, CreatedBy, CreatedAt)
++        VALUES (@v, @b, @type, @q, @cost, @rt, @rid, @child, @notes, @by, ${EGYPT_TS})
++    `);
++    const u = req(tx);
++    u.input('v', sql.Int, m.variantId);
++    u.input('b', sql.Int, m.branchId);
++    u.input('q', sql.Int, m.qtyChange);
++    u.input('cost', sql.Decimal(18, 2), m.unitCost ?? null);
++    await u.query(`
++        MERGE tbl_StockBalance AS t
++        USING (SELECT @v AS VariantID, @b AS BranchID) AS s
++        ON t.VariantID = s.VariantID AND t.BranchID = s.BranchID
++        WHEN MATCHED THEN UPDATE SET
++            Qty = t.Qty + @q,
++            LastCost = CASE WHEN @cost IS NOT NULL AND @q > 0 THEN @cost ELSE t.LastCost END
++        WHEN NOT MATCHED THEN INSERT (VariantID, BranchID, Qty, LastCost)
++            VALUES (@v, @b, @q, ISNULL(@cost, 0));
++    `);
++}
++
++/// هل الطفل مؤهل لـ«أول مرة مجانًا» لهذا الصنف؟ (صافي مباع سابق = صفر)
++async function freeFirstEligible(tx, itemId, childId) {
++    if (!childId) return false;
++    const item = await (async () => {
++        const r = req(tx);
++        r.input('i', sql.Int, itemId);
++        const res = await r.query(`SELECT FreeFirstPerChild FROM tbl_Item WHERE ItemID=@i`);
++        return res.recordset[0];
++    })();
++    if (!item || !item.FreeFirstPerChild) return false;
++    const r = req(tx);
++    r.input('i', sql.Int, itemId);
++    r.input('c', sql.Int, childId);
++    const res = await r.query(`
++        SELECT ISNULL(SUM(m.QtyChange), 0) AS net
++        FROM tbl_StockMovement m
++        JOIN tbl_ItemVariant v ON v.VariantID = m.VariantID
++        WHERE v.ItemID = @i AND m.ChildID = @c AND m.MovementType IN ('sale', 'sale_return')
++    `);
++    return (res.recordset[0].net || 0) === 0;
++}
++
++/// بيع: خصم من مخزون الفرع مع رفض ما فوق المتاح. يرمي خطأ httpStatus=400 عند الرفض.
++async function applySale(tx, { incomeId, variantId, branchId, qty, childId, byName, expectedKindId, free }) {
++    const vi = await getVariantItem(tx, variantId);
++    if (!vi) throw Object.assign(new Error('متغير الصنف غير موجود'), { httpStatus: 400 });
++    if (!vi.ItemActive || !vi.VariantActive) {
++        throw Object.assign(new Error(`الصنف «${vi.ItemName}» أو متغيره معطّل — لا يمكن بيعه`), { httpStatus: 400 });
++    }
++    if (expectedKindId != null && vi.IncomeKindID !== expectedKindId) {
++        throw Object.assign(new Error(`الصنف «${vi.ItemName}» غير مرتبط بنوع الإيراد المختار`), { httpStatus: 400 });
++    }
++    const bal = await getBalance(tx, variantId, branchId);
++    if (bal.Qty < qty) {
++        throw Object.assign(
++            new Error(`المخزون لا يكفي: المتاح من «${vi.ItemName} — ${vi.VariantLabel}» في هذا الفرع ${bal.Qty} والمطلوب ${qty}`),
++            { httpStatus: 400 });
++    }
++    await applyMovement(tx, {
++        variantId, branchId, type: 'sale', qtyChange: -qty,
++        refType: 'income', refId: incomeId, childId: childId ?? null,
++        notes: free ? 'أول مرة مجانًا' : null, byName,
++    });
++    return vi;
++}
++
++/// شراء: إدخال للمخزن بسعر تكلفة الوحدة
++async function applyPurchase(tx, { expenseId, variantId, branchId, qty, unitCost, byName }) {
++    const vi = await getVariantItem(tx, variantId);
++    if (!vi) throw Object.assign(new Error('متغير الصنف غير موجود'), { httpStatus: 400 });
++    await applyMovement(tx, {
++        variantId, branchId, type: 'purchase', qtyChange: qty,
++        unitCost: unitCost ?? null, refType: 'expense', refId: expenseId, byName,
++    });
++    return vi;
++}
++
++/// عكس أثر مستند (إيراد/مصروف) بالكامل — بحركات معاكسة للصافي فقط
++async function reverseRef(tx, { refType, refId, byName }) {
++    const r = req(tx);
++    r.input('rt', sql.VarChar, refType);
++    r.input('rid', sql.Int, refId);
++    const res = await r.query(`
++        SELECT VariantID, BranchID,
++               SUM(CASE WHEN MovementType IN ('sale','purchase') THEN QtyChange ELSE 0 END) AS mainQty,
++               SUM(CASE WHEN MovementType IN ('sale_return','purchase_return') THEN QtyChange ELSE 0 END) AS revQty,
++               MAX(CASE WHEN MovementType IN ('sale','purchase') THEN ChildID END) AS childId
++        FROM tbl_StockMovement
++        WHERE RefType = @rt AND RefID = @rid
++          AND MovementType IN ('sale','sale_return','purchase','purchase_return')
++        GROUP BY VariantID, BranchID
++    `);
++    for (const row of res.recordset) {
++        const net = (row.mainQty || 0) + (row.revQty || 0);
++        if (net === 0) continue;
++        const isSale = (row.mainQty || 0) < 0 || (row.mainQty === 0 && net < 0);
++        await applyMovement(tx, {
++            variantId: row.VariantID, branchId: row.BranchID,
++            type: isSale ? 'sale_return' : 'purchase_return',
++            qtyChange: -net, refType, refId,
++            childId: row.childId ?? null,
++            notes: 'عكس أثر تعديل أو حذف المستند', byName,
++        });
++    }
++}
++
++/// الحركات الصافية لمستند (بعد العكوس) — لوضع «الحفاظ» عند تعديل لا يذكر المخزون
++async function getRefMovements(tx, refType, refId) {
++    const r = req(tx);
++    r.input('rt', sql.VarChar, refType);
++    r.input('rid', sql.Int, refId);
++    const res = await r.query(`
++        SELECT VariantID, BranchID,
++               SUM(QtyChange) AS netQty,
++               MAX(CASE WHEN MovementType = 'purchase' THEN UnitCost END) AS unitCost,
++               MAX(ChildID) AS childId
++        FROM tbl_StockMovement
++        WHERE RefType = @rt AND RefID = @rid
++          AND MovementType IN ('sale', 'sale_return', 'purchase', 'purchase_return')
++        GROUP BY VariantID, BranchID
++        HAVING SUM(QtyChange) <> 0
++    `);
++    return res.recordset;
++}
++
++module.exports = { getVariantItem, getBalance, applyMovement, freeFirstEligible, applySale, applyPurchase, reverseRef, getRefMovements, EGYPT_TS };

@@ -1,4 +1,5 @@
 const { sql } = require('../config/db');
+const stock = require('../utils/stock');
 const { createAndPushNotification } = require('./notificationController');
 
 // ═══════════════════════════════════════════════════════════════
@@ -90,8 +91,12 @@ const addIncome = async (req, res) => {
         kindId,   // نوع الإيراد
         branchId, // الفرع
         childId,  // الطفل (مهم جداً)
-        receiptNo // رقم الإيصال الورقي (اختياري)
+        receiptNo, // رقم الإيصال الورقي (اختياري)
+        variantId, // 📦 متغير الصنف المباع (اختياري — لربط المخزون)
+        qty        // 📦 الكمية المباعة
     } = req.body;
+    let effectiveAmount = amount;
+    let freeApplied = false;
 
     const transaction = new sql.Transaction();
 
@@ -112,30 +117,54 @@ const addIncome = async (req, res) => {
 
         const newIncomeID = headResult.recordset[0].ID;
 
+        // 📦 ربط المخزون: التحقق من الصنف وقاعدة أول مرة مجانًا قبل التفاصيل
+        let saleVariant = null;
+        if (variantId && qty > 0) {
+            saleVariant = await stock.getVariantItem(transaction, variantId);
+            if (!saleVariant) throw Object.assign(new Error('متغير الصنف غير موجود'), { httpStatus: 400 });
+            if (saleVariant.IncomeKindID !== kindId) {
+                throw Object.assign(new Error(`الصنف «${saleVariant.ItemName}» غير مرتبط بنوع الإيراد المختار`), { httpStatus: 400 });
+            }
+            if (await stock.freeFirstEligible(transaction, saleVariant.ItemID, childId)) {
+                effectiveAmount = 0;
+                freeApplied = true;
+            }
+        }
+
         // 2️⃣ تسجيل التفاصيل (وربطها بالطفل)
         const requestDetail = new sql.Request(transaction);
         requestDetail.input('incID', sql.Int, newIncomeID);
-        requestDetail.input('amount', sql.Decimal(10, 2), amount);
+        requestDetail.input('amount', sql.Decimal(10, 2), effectiveAmount);
         requestDetail.input('kind', sql.SmallInt, kindId);
         requestDetail.input('branch', sql.SmallInt, branchId);
         requestDetail.input('child', sql.Int, childId); // هنا الربط بالطفل
         requestDetail.input('receipt', sql.VarChar, receiptNo);
         requestDetail.input('notes', sql.VarChar, notes);
+        requestDetail.input('num', sql.SmallInt, saleVariant ? qty : null);
+        requestDetail.input('variant', sql.Int, saleVariant ? variantId : null);
 
         await requestDetail.query(`
             INSERT INTO tbl_incomeDetalis 
-            (IDincome, incomeAmount, incomeKind, incomBranchtxt, child_ID, ReceiptNumber, Notes)
+            (IDincome, incomeAmount, incomeKind, incomBranchtxt, child_ID, ReceiptNumber, Notes, Num, ItemVariantID)
             VALUES 
-            (@incID, @amount, @kind, @branch, @child, @receipt, @notes)
+            (@incID, @amount, @kind, @branch, @child, @receipt, @notes, @num, @variant)
         `);
 
+        // 📦 خصم المخزون (يرفض ما فوق المتاح ويلغي العملية كلها)
+        if (saleVariant) {
+            await stock.applySale(transaction, {
+                incomeId: newIncomeID, variantId, branchId, qty,
+                childId, byName: user, expectedKindId: kindId, free: freeApplied,
+            });
+        }
+
         await transaction.commit();
-        res.status(201).json({ message: 'تم تحصيل المبلغ بنجاح ✅', id: newIncomeID });
+        res.status(201).json({ message: 'تم تحصيل المبلغ بنجاح ✅', id: newIncomeID, freeApplied });
 
     } catch (err) {
         await transaction.rollback();
         console.error(err);
-        res.status(500).json({ message: 'فشلت عملية التحصيل', error: err.message });
+        res.status(err.httpStatus || 500).json({ message: err.httpStatus ? err.message : 'فشلت عملية التحصيل', error: err.message });
     }
 };
 
@@ -294,15 +323,16 @@ await notifyAdminsAndAccountants(
         res.status(201).json({ 
             success: true,
             message: 'تم تحصيل المبلغ بنجاح ✅', 
-            id: newIncomeID 
+            id: newIncomeID,
+            freeApplied
         });
 
     } catch (err) {
         await transaction.rollback();
         console.error(err);
-        res.status(500).json({ 
+        res.status(err.httpStatus || 500).json({ 
             success: false,
-            message: 'فشلت عملية التحصيل', 
+            message: err.httpStatus ? err.message : 'فشلت عملية التحصيل', 
             error: err.message 
         });
     }
@@ -433,8 +463,12 @@ const addGeneralIncome = async (req, res) => {
         notes,
         userAdd,
         addTime,
-        payDate
+        payDate,
+        variantId, // 📦 متغير الصنف المباع (اختياري)
+        qty        // 📦 الكمية
     } = req.body;
+    let effectiveAmount = amount;
+    let freeApplied = false;
 
     if (!amount || isNaN(amount) || Number(amount) <= 0) {
         return res.status(400).json({ success: false, message: 'مبلغ غير صحيح' });
@@ -460,10 +494,24 @@ const addGeneralIncome = async (req, res) => {
 
         const newIncomeID = headResult.recordset[0].ID;
 
+        // 📦 ربط المخزون: التحقق وقاعدة أول مرة مجانًا
+        let saleVariant = null;
+        if (variantId && qty > 0) {
+            saleVariant = await stock.getVariantItem(transaction, variantId);
+            if (!saleVariant) throw Object.assign(new Error('متغير الصنف غير موجود'), { httpStatus: 400 });
+            if (saleVariant.IncomeKindID !== kindId) {
+                throw Object.assign(new Error(`الصنف «${saleVariant.ItemName}» غير مرتبط بنوع الإيراد المختار`), { httpStatus: 400 });
+            }
+            if (await stock.freeFirstEligible(transaction, saleVariant.ItemID, childId)) {
+                effectiveAmount = 0;
+                freeApplied = true;
+            }
+        }
+
         // 2️⃣ تسجيل التفاصيل في tbl_incomeDetalis
         const requestDetail = new sql.Request(transaction);
         requestDetail.input('incID', sql.Int, newIncomeID);
-        requestDetail.input('amount', sql.Decimal(10, 2), amount);
+        requestDetail.input('amount', sql.Decimal(10, 2), effectiveAmount);
         requestDetail.input('kind', sql.SmallInt, kindId);
         requestDetail.input('branch', sql.SmallInt, branchId);
         requestDetail.input('child', sql.Int, childId);
@@ -471,13 +519,23 @@ const addGeneralIncome = async (req, res) => {
         requestDetail.input('receipt', sql.VarChar, receiptNo);
         requestDetail.input('notes', sql.VarChar, notes);
         requestDetail.input('datePay', sql.Date, payDate);
+        requestDetail.input('num', sql.SmallInt, saleVariant ? qty : null);
+        requestDetail.input('variant', sql.Int, saleVariant ? variantId : null);
 
         await requestDetail.query(`
             INSERT INTO tbl_incomeDetalis 
-            (IDincome, incomeAmount, incomeKind, incomBranchtxt, child_ID, incomeSessiontxt, ReceiptNumber, Notes, date_Pay)
+            (IDincome, incomeAmount, incomeKind, incomBranchtxt, child_ID, incomeSessiontxt, ReceiptNumber, Notes, date_Pay, Num, ItemVariantID)
             VALUES 
-            (@incID, @amount, @kind, @branch, @child, @session, @receipt, @notes, @datePay)
+            (@incID, @amount, @kind, @branch, @child, @session, @receipt, @notes, @datePay, @num, @variant)
         `);
+
+        // 📦 خصم المخزون
+        if (saleVariant) {
+            await stock.applySale(transaction, {
+                incomeId: newIncomeID, variantId, branchId, qty,
+                childId, byName: userAdd, expectedKindId: kindId, free: freeApplied,
+            });
+        }
 
         await transaction.commit();
         // 🔍 جلب اسم الطفل للإشعار
@@ -674,6 +732,8 @@ const getIncomeById = async (req, res) => {
                 b.IDbranch as BranchId,
                 b.branchName,
                 d.ID as DetailId,
+                d.Num,
+                d.ItemVariantID,
                 d.incomeAmount, 
                 d.ReceiptNumber,
                 d.Notes,
@@ -715,13 +775,54 @@ const updateIncome = async (req, res) => {
         notes,
         payDate,
         useredit,
-        editTime
+        editTime,
+        variantId, // 📦 متغير الصنف (اختياري)
+        qty        // 📦 الكمية
     } = req.body;
+    let effectiveAmount = amount;
+    let freeApplied = false;
 
     const transaction = new sql.Transaction();
 
     try {
         await transaction.begin();
+
+        // 📦 وضع الحفاظ: تعديل لا يذكر المخزون (شاشة المراجعة) يبقي أثر البيع كما هو
+        const hasStockFields = variantId !== undefined;
+        let preservedSale = null;
+        if (!hasStockFields) {
+            const rows = await stock.getRefMovements(transaction, 'income', parseInt(id));
+            preservedSale = rows.find(r => r.netQty < 0) || null;
+        }
+
+        // 📦 عكس أثر المخزون القديم أولًا (حركات معاكسة للصافي)
+        await stock.reverseRef(transaction, { refType: 'income', refId: parseInt(id), byName: useredit });
+
+        // 📦 التحقق من البيع الجديد وقاعدة أول مرة مجانًا (بعد العكس)
+        let saleVariant = null;
+        let effVariantId = null;
+        let effQty = null;
+        if (hasStockFields && variantId && qty > 0) {
+            saleVariant = await stock.getVariantItem(transaction, variantId);
+            if (!saleVariant) throw Object.assign(new Error('متغير الصنف غير موجود'), { httpStatus: 400 });
+            if (saleVariant.IncomeKindID !== kindId) {
+                throw Object.assign(new Error(`الصنف «${saleVariant.ItemName}» غير مرتبط بنوع الإيراد المختار`), { httpStatus: 400 });
+            }
+            if (await stock.freeFirstEligible(transaction, saleVariant.ItemID, childId)) {
+                effectiveAmount = 0;
+                freeApplied = true;
+            }
+            effVariantId = variantId;
+            effQty = qty;
+        } else if (!hasStockFields && preservedSale) {
+            // إعادة تطبيق نفس البيع إن بقي النوع مرتبطًا — وإلا يُفك الربط ويعود الرصيد
+            const vi = await stock.getVariantItem(transaction, preservedSale.VariantID);
+            if (vi && vi.IncomeKindID === kindId) {
+                saleVariant = vi;
+                effVariantId = preservedSale.VariantID;
+                effQty = Math.abs(preservedSale.netQty);
+            }
+        }
 
         // 1️⃣ تحديث رأس الإيصال
         const requestHead = new sql.Request(transaction);
@@ -744,7 +845,7 @@ const updateIncome = async (req, res) => {
         // 2️⃣ تحديث التفاصيل
         const requestDetail = new sql.Request(transaction);
         requestDetail.input('incId', sql.Int, id);
-        requestDetail.input('amount', sql.Decimal(10, 2), amount);
+        requestDetail.input('amount', sql.Decimal(10, 2), effectiveAmount);
         requestDetail.input('kind', sql.SmallInt, kindId);
         requestDetail.input('branch', sql.SmallInt, branchId);
         requestDetail.input('child', sql.Int, childId);
@@ -752,6 +853,8 @@ const updateIncome = async (req, res) => {
         requestDetail.input('receipt', sql.VarChar, receiptNo);
         requestDetail.input('notes', sql.VarChar, notes);
         requestDetail.input('datePay', sql.Date, payDate);
+        requestDetail.input('num', sql.SmallInt, saleVariant ? effQty : null);
+        requestDetail.input('variant', sql.Int, saleVariant ? effVariantId : null);
 
         await requestDetail.query(`
             UPDATE tbl_incomeDetalis 
@@ -762,9 +865,19 @@ const updateIncome = async (req, res) => {
                 incomeSessiontxt = @session,
                 ReceiptNumber = @receipt,
                 Notes = @notes,
-                date_Pay = @datePay
+                date_Pay = @datePay,
+                Num = @num,
+                ItemVariantID = @variant
             WHERE IDincome = @incId
         `);
+
+        // 📦 تطبيق خصم المخزون الجديد
+        if (saleVariant) {
+            await stock.applySale(transaction, {
+                incomeId: parseInt(id), variantId: effVariantId, branchId, qty: effQty,
+                childId, byName: useredit, expectedKindId: kindId, free: freeApplied,
+            });
+        }
 
         await transaction.commit();
          // 🔍 جلب اسم الطفل للإشعار
@@ -787,12 +900,12 @@ await notifyAdminsAndAccountants(
     'income',
     parseInt(id)
 );
-        res.status(200).json({ success: true, message: 'تم تعديل الإيراد بنجاح ✅' });
+        res.status(200).json({ success: true, message: 'تم تعديل الإيراد بنجاح ✅', freeApplied });
 
     } catch (err) {
         await transaction.rollback();
         console.error(err);
-        res.status(500).json({ success: false, message: 'فشل تعديل الإيراد', error: err.message });
+        res.status(err.httpStatus || 500).json({ success: false, message: err.httpStatus ? err.message : 'فشل تعديل الإيراد', error: err.message });
     }
 };
 
@@ -806,6 +919,9 @@ const deleteIncome = async (req, res) => {
 
     try {
         await transaction.begin();
+
+        // 📦 عكس أثر المخزون قبل الحذف (يعود الرصيد كما كان)
+        await stock.reverseRef(transaction, { refType: 'income', refId: parseInt(id), byName: 'حذف إيراد' });
 
         // 🔍 جلب بيانات الإيراد قبل الحذف (للإشعار)
         const getDataRequest = new sql.Request(transaction);

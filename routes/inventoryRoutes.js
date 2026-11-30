@@ -14,5 +14,14 @@ router.put('/variants/:id', inventoryController.updateVariant);
 router.get('/stock', inventoryController.getStock);
 router.post('/opening', inventoryController.postOpening);
 router.get('/movements', inventoryController.getMovements);
+router.get('/free-first', inventoryController.freeFirstCheck);
+router.get('/ref-movements', inventoryController.refMovements);
+
+// 🔁 التحويلات والتسويات والتقارير
+router.post('/transfers', inventoryController.createTransfer);
+router.get('/transfers', inventoryController.listTransfers);
+router.post('/transfers/:id/receive', inventoryController.receiveTransfer);
+router.post('/adjust', inventoryController.adjustStock);
+router.get('/reports/item-sales', inventoryController.itemSalesReport);
 
 module.exports = router;

@@ -1,4 +1,5 @@
 const { sql } = require('../config/db');
+const stock = require('../utils/stock');
 const { createAndPushNotification } = require('./notificationController'); // 👈 استيراد الإشعارات
 
 // ═══════════════════════════════════════════════════════════════
@@ -80,7 +81,7 @@ const getBranches = async (req, res) => {
 
 // ===== 4. إضافة مصروف (مع إشعار) =====
 const addExpense = async (req, res) => {
-    const { amount, byan, date, user, kindId, branchId, addTime } = req.body;
+    const { amount, byan, date, user, kindId, branchId, addTime, stockIn } = req.body; // stockIn: شراء بضاعة اختياري {variantId, qty, unitCost, branchId}
 
     const transaction = new sql.Transaction();
 
@@ -117,6 +118,18 @@ const addExpense = async (req, res) => {
             (@expID, @amount, @byan, @kind, @branch)
         `);
 
+        // 📦 شراء بضاعة: إدخال للمخزون داخل نفس المعاملة
+        if (stockIn && stockIn.variantId && stockIn.qty > 0) {
+            await stock.applyPurchase(transaction, {
+                expenseId: newExpenseID,
+                variantId: stockIn.variantId,
+                branchId: stockIn.branchId || branchId,
+                qty: stockIn.qty,
+                unitCost: stockIn.unitCost,
+                byName: user,
+            });
+        }
+
         await transaction.commit();
 
         // 🔔 إرسال الإشعار
@@ -133,19 +146,30 @@ const addExpense = async (req, res) => {
     } catch (err) {
         await transaction.rollback();
         console.error('Add Expense Error:', err);
-        res.status(500).json({ message: 'Failed to add expense', error: err.message });
+        res.status(err.httpStatus || 500).json({ message: err.httpStatus ? err.message : 'Failed to add expense', error: err.message });
     }
 };
 
 // ===== 5. تعديل مصروف (مع إشعار) =====
 const updateExpense = async (req, res) => {
     const { id } = req.params;
-    const { amount, byan, date, kindId, branchId, user, editTime } = req.body;
+    const { amount, byan, date, kindId, branchId, user, editTime, stockIn } = req.body;
 
     const transaction = new sql.Transaction();
 
     try {
         await transaction.begin();
+
+        // 📦 وضع الحفاظ: تعديل بلا حقل مخزون يبقي أثر الشراء كما هو
+        const hasStockField = stockIn !== undefined;
+        let preservedPurchase = null;
+        if (!hasStockField) {
+            const rows = await stock.getRefMovements(transaction, 'expense', parseInt(id));
+            preservedPurchase = rows.find(r => r.netQty > 0) || null;
+        }
+
+        // 📦 عكس أثر الشراء القديم أولًا
+        await stock.reverseRef(transaction, { refType: 'expense', refId: parseInt(id), byName: user });
 
         const requestHead = new sql.Request(transaction);
         requestHead.input('id', sql.Int, parseInt(id));
@@ -172,6 +196,27 @@ const updateExpense = async (req, res) => {
             WHERE IDExpense = @expID
         `);
 
+        // 📦 إعادة تطبيق الشراء: الجديد إن ذُكر، أو المحفوظ كما هو
+        if (hasStockField && stockIn && stockIn.variantId && stockIn.qty > 0) {
+            await stock.applyPurchase(transaction, {
+                expenseId: parseInt(id),
+                variantId: stockIn.variantId,
+                branchId: stockIn.branchId || branchId,
+                qty: stockIn.qty,
+                unitCost: stockIn.unitCost,
+                byName: user,
+            });
+        } else if (!hasStockField && preservedPurchase) {
+            await stock.applyPurchase(transaction, {
+                expenseId: parseInt(id),
+                variantId: preservedPurchase.VariantID,
+                branchId: preservedPurchase.BranchID,
+                qty: preservedPurchase.netQty,
+                unitCost: preservedPurchase.unitCost,
+                byName: user,
+            });
+        }
+
         await transaction.commit();
 
         // 🔔 إرسال الإشعار
@@ -188,7 +233,7 @@ const updateExpense = async (req, res) => {
     } catch (err) {
         await transaction.rollback();
         console.error('Update Expense Error:', err);
-        res.status(500).json({ message: 'Failed to update expense', error: err.message });
+        res.status(err.httpStatus || 500).json({ message: err.httpStatus ? err.message : 'Failed to update expense', error: err.message });
     }
 };
 
@@ -200,6 +245,9 @@ const deleteExpense = async (req, res) => {
 
     try {
         await transaction.begin();
+
+        // 📦 عكس أثر الشراء قبل الحذف (تخرج البضاعة من المخزون)
+        await stock.reverseRef(transaction, { refType: 'expense', refId: parseInt(id), byName: 'حذف مصروف' });
 
         // 🔍 جلب البيانات قبل الحذف (عشان الإشعار)
         const getDataRequest = new sql.Request(transaction);
