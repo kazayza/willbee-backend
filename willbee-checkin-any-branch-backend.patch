@@ -1,0 +1,264 @@
+diff --git a/controllers/checkinController.js b/controllers/checkinController.js
+index fea53f1..8cb772b 100644
+--- a/controllers/checkinController.js
++++ b/controllers/checkinController.js
+@@ -96,26 +96,93 @@ const validateMobileAttempt = (emp, deviceId) => {
+     return null;
+ };
+ 
+-// التحقق من الموقع داخل نطاق الفرع (إلا المعفيين من الموقع)
+-const validateLocation = (emp, lat, lng) => {
+-    if (emp.ExemptFromLocation) return null;
++// مطابقة الموقع بأي فرع من فروع الحضانة (قرار المالك 2026-11-30):
++// يكفي أن يكون الموظف داخل نطاق أي فرع مضبوطة إحداثياته، ويُحسب
++// حضوره بمواعيد الفرع الذي بصم منه فعلًا ويُسجَّل اسمه في سجل اليوم.
++const matchAnyBranch = async (lat, lng) => {
++    const r = new sql.Request();
++    const res = await r.query(`
++        SELECT IDbranch, branchName, Latitude, Longitude,
++               CheckinRadiusMeters,
++               CONVERT(varchar(5), WorkStart, 108) AS WorkStart,
++               CONVERT(varchar(5), WorkEnd, 108) AS WorkEnd,
++               GraceMinutes, WeeklyOffDays
++        FROM tbl_Branch
++        WHERE Latitude IS NOT NULL AND Longitude IS NOT NULL
++    `);
++    let matched = null;
++    let nearest = null;
++    for (const b of res.recordset) {
++        const dist = distanceMeters(
++            Number(lat),
++            Number(lng),
++            Number(b.Latitude),
++            Number(b.Longitude)
++        );
++        const radius = b.CheckinRadiusMeters || 150;
++        if (!nearest || dist < nearest.dist) nearest = { branch: b, dist };
++        if (dist <= radius && (!matched || dist < matched.dist)) {
++            matched = { branch: b, dist };
++        }
++    }
++    return {
++        matched: matched ? matched.branch : null,
++        nearest: nearest ? nearest.branch : null,
++        nearestDist: nearest ? nearest.dist : null,
++    };
++};
++
++// التحقق من الموقع: داخل نطاق أي فرع (إلا المعفيين من الموقع)
++// تُرجع { error } عند الرفض أو { matched } عند القبول
++const validateLocationAny = async (emp, lat, lng) => {
++    if (emp.ExemptFromLocation) return { matched: null };
+     if (lat == null || lng == null) {
+-        return 'تعذر تحديد موقعك — فعّل خدمة الموقع وحاول مجددًا';
++        return { error: 'تعذر تحديد موقعك — فعّل خدمة الموقع وحاول مجددًا' };
+     }
+-    if (emp.Latitude == null || emp.Longitude == null) {
+-        return 'لم تُضبط إحداثيات هذا الفرع بعد — راجع الإدارة';
++    const m = await matchAnyBranch(lat, lng);
++    if (!m.matched) {
++        if (m.nearest) {
++            return {
++                error: `أنت خارج نطاق كل الفروع — أقرب فرع «${m.nearest.branchName}» على بعد ${m.nearestDist} متر`,
++            };
++        }
++        return { error: 'لم تُضبط إحداثيات أي فرع بعد — راجع الإدارة' };
+     }
+-    const dist = distanceMeters(
+-        Number(lat),
+-        Number(lng),
+-        Number(emp.Latitude),
+-        Number(emp.Longitude)
+-    );
+-    const radius = emp.CheckinRadiusMeters || 150;
+-    if (dist > radius) {
+-        return `أنت خارج نطاق الفرع — أنت على بعد ${dist} متر، والنطاق المسموح ${radius} متر`;
++    return { matched: m.matched };
++};
++
++// إعدادات الفرع الفعّالة لحساب التأخير ونوع اليوم: مواعيد الفرع
++// الذي بصم منه الموظف إن وُجد، وإلا مواعيد فرعه الأصلي
++const effectiveSettings = (emp, matched) =>
++    matched
++        ? {
++              ...emp,
++              WorkStart: matched.WorkStart,
++              WorkEnd: matched.WorkEnd,
++              GraceMinutes: matched.GraceMinutes,
++              WeeklyOffDays: matched.WeeklyOffDays,
++          }
++        : emp;
++
++// تسجيل فرع البصمة الفعلي في سجل اليوم — بأفضل جهد: غياب العمود
++// (قبل تشغيل SQL) لا يُفشل التسجيل نفسه أبدًا
++const recordCheckinBranch = async (empId, today, branchId, onlyIfEmpty) => {
++    if (!branchId) return;
++    try {
++        const r = new sql.Request();
++        await r
++            .input('b', sql.SmallInt, branchId)
++            .input('e', sql.Int, empId)
++            .input('d', sql.Date, today)
++            .query(`
++                UPDATE tbl_AttendanceLog
++                SET CheckinBranchID = @b
++                WHERE EmpID = @e AND LogDate = @d
++                  ${onlyIfEmpty ? 'AND CheckinBranchID IS NULL' : ''}
++            `);
++    } catch (e) {
++        console.error('recordCheckinBranch failed:', e.message);
+     }
+-    return null;
+ };
+ 
+ 
+@@ -427,11 +494,13 @@ exports.getStatus = async (req, res) => {
+             .input('empId', sql.Int, empId)
+             .input('today', sql.Date, today)
+             .query(`
+-                SELECT CONVERT(varchar(5), CheckInTime, 108) AS CheckInTime,
+-                       CONVERT(varchar(5), CheckOutTime, 108) AS CheckOutTime,
+-                       LateMinutes, EarlyLeaveMinutes, Method
+-                FROM tbl_AttendanceLog
+-                WHERE EmpID = @empId AND LogDate = @today
++                SELECT CONVERT(varchar(5), l.CheckInTime, 108) AS CheckInTime,
++                       CONVERT(varchar(5), l.CheckOutTime, 108) AS CheckOutTime,
++                       l.LateMinutes, l.EarlyLeaveMinutes, l.Method,
++                       cb.branchName AS CheckinBranchName
++                FROM tbl_AttendanceLog l
++                LEFT JOIN tbl_Branch cb ON cb.IDbranch = l.CheckinBranchID
++                WHERE l.EmpID = @empId AND l.LogDate = @today
+             `);
+ 
+         res.json({
+@@ -495,14 +564,15 @@ exports.checkIn = async (req, res) => {
+                     `UPDATE tbl_empolyee SET BoundDeviceId = @deviceId WHERE ID = @empId`
+                 );
+         }
+-        const locInvalid = validateLocation(emp, lat, lng);
+-        if (locInvalid) {
+-            return res.status(403).json({ success: false, message: locInvalid });
++        const loc = await validateLocationAny(emp, lat, lng);
++        if (loc.error) {
++            return res.status(403).json({ success: false, message: loc.error });
+         }
++        const eff = effectiveSettings(emp, loc.matched);
+ 
+         const now = egyptNow();
+         const today = dateStr(now);
+-        const day = await resolveDayKind(new sql.Request(), emp, now, today);
++        const day = await resolveDayKind(new sql.Request(), eff, now, today);
+ 
+         // هل سجل اليوم من قبل؟
+         const existReq = new sql.Request();
+@@ -520,12 +590,13 @@ exports.checkIn = async (req, res) => {
+             });
+         }
+ 
+-        // حساب التأخير: بعد وقت الحضور + السماح يبدأ العدّ من وقت الحضور
++        // حساب التأخير بمواعيد الفرع الذي بصم منه:
++        // بعد وقت الحضور + السماح يبدأ العدّ من وقت الحضور
+         let late = 0;
+-        const startMin = toMinutes(emp.WorkStart);
++        const startMin = toMinutes(eff.WorkStart);
+         if (startMin !== null) {
+             const nowMin = now.getHours() * 60 + now.getMinutes();
+-            if (nowMin > startMin + (emp.GraceMinutes || 0)) {
++            if (nowMin > startMin + (eff.GraceMinutes || 0)) {
+                 late = nowMin - startMin;
+             }
+         }
+@@ -563,13 +634,27 @@ exports.checkIn = async (req, res) => {
+                 `);
+         }
+ 
++        await recordCheckinBranch(
++            emp.ID,
++            today,
++            loc.matched ? loc.matched.IDbranch : null,
++            false
++        );
++        const fromBranch =
++            loc.matched && loc.matched.IDbranch !== emp.BranchID
++                ? ` من فرع ${loc.matched.branchName}`
++                : '';
+         res.json({
+             success: true,
+             message:
+                 late > 0
+-                    ? `تم تسجيل حضورك الساعة ${timeStr(now)} — متأخر ${late} دقيقة`
+-                    : `تم تسجيل حضورك الساعة ${timeStr(now)}`,
+-            data: { checkInTime: timeStr(now), lateMinutes: late },
++                    ? `تم تسجيل حضورك الساعة ${timeStr(now)}${fromBranch} — متأخر ${late} دقيقة`
++                    : `تم تسجيل حضورك الساعة ${timeStr(now)}${fromBranch}`,
++            data: {
++                checkInTime: timeStr(now),
++                lateMinutes: late,
++                branchName: loc.matched ? loc.matched.branchName : null,
++            },
+         });
+     } catch (err) {
+         res.status(500).json({ success: false, message: err.message });
+@@ -592,10 +677,11 @@ exports.checkOut = async (req, res) => {
+         if (invalid) {
+             return res.status(403).json({ success: false, message: invalid });
+         }
+-        const locInvalid = validateLocation(emp, lat, lng);
+-        if (locInvalid) {
+-            return res.status(403).json({ success: false, message: locInvalid });
++        const loc = await validateLocationAny(emp, lat, lng);
++        if (loc.error) {
++            return res.status(403).json({ success: false, message: loc.error });
+         }
++        const eff = effectiveSettings(emp, loc.matched);
+ 
+         const now = egyptNow();
+         const today = dateStr(now);
+@@ -623,7 +709,7 @@ exports.checkOut = async (req, res) => {
+         }
+ 
+         let early = 0;
+-        const endMin = toMinutes(emp.WorkEnd);
++        const endMin = toMinutes(eff.WorkEnd);
+         if (endMin !== null) {
+             const nowMin = now.getHours() * 60 + now.getMinutes();
+             if (nowMin < endMin) early = endMin - nowMin;
+@@ -643,13 +729,23 @@ exports.checkOut = async (req, res) => {
+                 WHERE LogID = @logId
+             `);
+ 
++        await recordCheckinBranch(
++            emp.ID,
++            today,
++            loc.matched ? loc.matched.IDbranch : null,
++            true
++        );
+         res.json({
+             success: true,
+             message:
+                 early > 0
+                     ? `تم تسجيل انصرافك الساعة ${timeStr(now)} — انصراف مبكر ${early} دقيقة`
+                     : `تم تسجيل انصرافك الساعة ${timeStr(now)}`,
+-            data: { checkOutTime: timeStr(now), earlyLeaveMinutes: early },
++            data: {
++                checkOutTime: timeStr(now),
++                earlyLeaveMinutes: early,
++                branchName: loc.matched ? loc.matched.branchName : null,
++            },
+         });
+     } catch (err) {
+         res.status(500).json({ success: false, message: err.message });
+@@ -828,10 +924,12 @@ exports.getDay = async (req, res) => {
+                        CONVERT(varchar(5), l.CheckInTime, 108) AS CheckInTime,
+                        CONVERT(varchar(5), l.CheckOutTime, 108) AS CheckOutTime,
+                        l.LateMinutes, l.EarlyLeaveMinutes, l.Method,
+-                       l.ManualReason, p.PermType AS ApprovedPermission
++                       l.ManualReason, p.PermType AS ApprovedPermission,
++                       cb.branchName AS CheckinBranchName
+                 FROM tbl_empolyee e
+                 LEFT JOIN tbl_AttendanceLog l
+                        ON l.EmpID = e.ID AND l.LogDate = @date
++                LEFT JOIN tbl_Branch cb ON cb.IDbranch = l.CheckinBranchID
+                 LEFT JOIN tbl_PermissionRequest p
+                        ON p.EmpID = e.ID AND p.RequestDate = @date
+                       AND p.Status = 'approved'
