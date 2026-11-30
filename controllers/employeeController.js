@@ -132,6 +132,22 @@ const createEmployee = async (req, res) => {
         }
 
         await transaction.commit();
+
+        // 📋 سجل المراجعة: تسجيل الإضافة (خطؤه لا يُفشل الحفظ أبدًا)
+        try {
+            const auditReq = new sql.Request();
+            auditReq.input('rec', sql.Int, newEmpID);
+            auditReq.input('new', sql.NVarChar, JSON.stringify({
+                _editor: userAdd || null,
+                empName, mobile1, email, job, BranchID: branchId,
+            }));
+            await auditReq.query(`
+                INSERT INTO tbl_AuditLog (UserID, ActionType, TableName, RecordID, OldValues, NewValues, Timestamp)
+                VALUES (NULL, 'Add', 'tbl_empolyee', @rec, NULL, @new,
+                        GETUTCDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Egypt Standard Time')
+            `);
+        } catch (e) { console.error('audit log failed (employee add):', e.message); }
+
         res.status(201).json({ message: 'تم إضافة الموظف وراتبه بنجاح 👔' });
 
     } catch (err) {

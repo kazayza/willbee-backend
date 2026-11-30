@@ -1,4 +1,5 @@
 const { sql } = require('../config/db');
+const admin = require('firebase-admin');
 
 // ═══════════════════════════════════════════════════════════════
 // 🕐 الحضور والانصراف بالبصمة من الهاتف — المرحلة الثانية
@@ -117,6 +118,86 @@ const validateLocation = (emp, lat, lng) => {
     return null;
 };
 
+
+// ───────────────────────────────────────────────────────────────
+// 📋 كتابة سجل المراجعة — خطؤها لا يُفشل العملية أبدًا
+// ───────────────────────────────────────────────────────────────
+const EGYPT_TS = "GETUTCDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Egypt Standard Time'";
+const auditLog = async (action, table, recordId, oldObj, newObj) => {
+    try {
+        const r = new sql.Request();
+        r.input('rec', sql.Int, recordId ?? null);
+        r.input('old', sql.NVarChar, oldObj ? JSON.stringify(oldObj) : null);
+        r.input('new', sql.NVarChar, newObj ? JSON.stringify(newObj) : null);
+        await r.query(`
+            INSERT INTO tbl_AuditLog (UserID, ActionType, TableName, RecordID, OldValues, NewValues, Timestamp)
+            VALUES (NULL, '${action}', '${table}', @rec, @old, @new, ${EGYPT_TS})
+        `);
+    } catch (e) {
+        console.error(`audit log failed (${table}/${action}):`, e.message);
+    }
+};
+
+// ───────────────────────────────────────────────────────────────
+// 🔔 إشعار داخل التطبيق + دفع FCM لمستخدمين بعينهم
+// ───────────────────────────────────────────────────────────────
+const notifyUsers = async (users, title, message, type) => {
+    try {
+        const tokens = [];
+        for (const u of users) {
+            const ins = new sql.Request();
+            ins.input('uid', sql.Int, u.UserId);
+            ins.input('title', sql.NVarChar, title);
+            ins.input('msg', sql.NVarChar, message);
+            ins.input('type', sql.NVarChar, type || 'Attendance');
+            await ins.query(`
+                INSERT INTO tbl_Notifications
+                (UserID, Title, Message, NotificationType, IsRead, CreatedAt, IsDeleted)
+                VALUES (@uid, @title, @msg, @type, 0, ${EGYPT_TS}, 0)
+            `);
+            if (u.fcm_token) tokens.push(u.fcm_token);
+        }
+        if (tokens.length > 0) {
+            try {
+                await admin.messaging().sendEachForMulticast({
+                    notification: { title, body: message },
+                    tokens,
+                });
+            } catch (e) {
+                console.error('FCM send failed:', e.message);
+            }
+        }
+    } catch (e) {
+        console.error('notifyUsers failed:', e.message);
+    }
+};
+
+const managerUsers = async () => {
+    const r = new sql.Request();
+    const res = await r.query(`
+        SELECT UserId, fcm_token FROM tbl_users
+        WHERE ISNULL(IsActive, 1) = 1 AND Role IN ('Admin', 'Manager', 'admin')
+    `);
+    return res.recordset;
+};
+
+const userForEmployee = async (empId) => {
+    const r = new sql.Request();
+    const res = await r
+        .input('empId', sql.Int, empId)
+        .query(`
+            SELECT UserId, fcm_token FROM tbl_users
+            WHERE EmpID = @empId AND ISNULL(IsActive, 1) = 1
+        `);
+    return res.recordset;
+};
+
+const PERM_TYPE_LABELS = {
+    late_morning: 'تأخير صباحي',
+    early_leave: 'انصراف مبكر',
+    temp_exit: 'خروج مؤقت',
+};
+
 // ───────────────────────────────────────────────────────────────
 // ⚙️ إعدادات الفروع (الأدمن)
 // ───────────────────────────────────────────────────────────────
@@ -194,6 +275,14 @@ exports.updateBranchSettings = async (req, res) => {
                     GraceMinutes = @grace, WeeklyOffDays = @offDays
                 WHERE IDbranch = @branchId
             `);
+        await auditLog('Update', 'tbl_Branch', branchId, null, {
+            _editor: (req.body && req.body.byName) || null,
+            branchId, latitude: lat, longitude: lng,
+            radiusMeters: Math.max(20, parseInt(radiusMeters, 10) || 150),
+            workStart: workStart || null, workEnd: workEnd || null,
+            graceMinutes: Math.max(0, parseInt(graceMinutes, 10) || 0),
+            weeklyOffDays: weeklyOffDays || '',
+        });
         res.json({ success: true, message: 'تم حفظ إعدادات الفرع' });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });
@@ -239,6 +328,10 @@ exports.addHoliday = async (req, res) => {
             .query(
                 `INSERT INTO tbl_OfficialHoliday (HolidayDate, HolidayName) VALUES (@date, @name)`
             );
+        await auditLog('Add', 'tbl_OfficialHoliday', null, null, {
+            _editor: (req.body && req.body.byName) || null,
+            HolidayDate: date, HolidayName: String(name).trim(),
+        });
         res.json({ success: true, message: 'تمت إضافة العطلة' });
     } catch (err) {
         if (err.number === 2627 || err.number === 2601) {
@@ -253,10 +346,21 @@ exports.addHoliday = async (req, res) => {
 
 exports.deleteHoliday = async (req, res) => {
     try {
+        const hid = parseInt(req.params.id, 10);
+        const snapReq = new sql.Request();
+        const snap = await snapReq
+            .input('id', sql.Int, hid)
+            .query(`
+                SELECT CONVERT(varchar(10), HolidayDate, 23) AS HolidayDate, HolidayName
+                FROM tbl_OfficialHoliday WHERE HolidayID = @id
+            `);
         const request = new sql.Request();
         await request
-            .input('id', sql.Int, parseInt(req.params.id, 10))
+            .input('id', sql.Int, hid)
             .query(`DELETE FROM tbl_OfficialHoliday WHERE HolidayID = @id`);
+        await auditLog('Delete', 'tbl_OfficialHoliday', hid,
+            snap.recordset[0] || null,
+            { _editor: (req.query && req.query.byName) || null });
         res.json({ success: true, message: 'تم حذف العطلة' });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });
@@ -626,6 +730,18 @@ exports.manualEntry = async (req, res) => {
                         @byName, @reason, @late, @early, @dayKind)
             `);
         }
+        await auditLog(
+            exist.recordset.length > 0 ? 'Update' : 'Add',
+            'tbl_AttendanceLog',
+            exist.recordset.length > 0 ? exist.recordset[0].LogID : null,
+            null,
+            {
+                _editor: byName || null,
+                EmpID: emp.ID, empName: emp.empName, LogDate: date,
+                CheckInTime: checkIn || null, CheckOutTime: checkOut || null,
+                ManualReason: String(reason).trim(), Method: 'manual',
+            }
+        );
         res.json({ success: true, message: 'تم حفظ التسجيل اليدوي' });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });
@@ -680,10 +796,13 @@ exports.getDay = async (req, res) => {
                        CONVERT(varchar(5), l.CheckInTime, 108) AS CheckInTime,
                        CONVERT(varchar(5), l.CheckOutTime, 108) AS CheckOutTime,
                        l.LateMinutes, l.EarlyLeaveMinutes, l.Method,
-                       l.ManualReason
+                       l.ManualReason, p.PermType AS ApprovedPermission
                 FROM tbl_empolyee e
                 LEFT JOIN tbl_AttendanceLog l
                        ON l.EmpID = e.ID AND l.LogDate = @date
+                LEFT JOIN tbl_PermissionRequest p
+                       ON p.EmpID = e.ID AND p.RequestDate = @date
+                      AND p.Status = 'approved'
                 WHERE e.BranchID = @branchId AND ISNULL(e.empstatus, 1) = 1
                 ORDER BY e.empName
             `);
@@ -746,6 +865,14 @@ exports.updateRights = async (req, res) => {
                                          ELSE BoundDeviceId END
                 WHERE ID = @empId
             `);
+        await auditLog('Update', 'tbl_empolyee', empId, null, {
+            _editor: (req.body && req.body.byName) || null,
+            CanMobileCheckin: !!canMobileCheckin,
+            ExemptFromLocation: !!exemptFromLocation,
+            ExemptFromAttendance: !!exemptFromAttendance,
+            DeviceReset: !!resetDevice,
+            _section: 'حقوق الحضور',
+        });
         res.json({ success: true, message: 'تم حفظ حقوق الحضور' });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });
@@ -769,6 +896,190 @@ exports.getRights = async (req, res) => {
                 .json({ success: false, message: 'الموظف غير موجود' });
         }
         res.json({ success: true, data: result.recordset[0] });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+};
+
+// ───────────────────────────────────────────────────────────────
+// 🙋 طلبات الأذونات — الموظف يطلب، والمدير يعتمد أو يرفض
+//    الأنواع: تأخير صباحي / انصراف مبكر / خروج مؤقت.
+//    الإذن المعتمد يُحفظ ليُعفي صاحبه عند ربط المرتبات لاحقًا.
+// ───────────────────────────────────────────────────────────────
+exports.createPermission = async (req, res) => {
+    try {
+        const { empId, date, type, fromTime, toTime, minutes, reason } =
+            req.body || {};
+        if (!PERM_TYPE_LABELS[type]) {
+            return res
+                .status(400)
+                .json({ success: false, message: 'نوع الإذن غير صحيح' });
+        }
+        if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+            return res
+                .status(400)
+                .json({ success: false, message: 'أدخل تاريخ الإذن' });
+        }
+        if (!reason || !String(reason).trim()) {
+            return res
+                .status(400)
+                .json({ success: false, message: 'سبب الإذن إلزامي' });
+        }
+        const emp = await loadEmployeeWithBranch(parseInt(empId, 10));
+        if (!emp) {
+            return res
+                .status(404)
+                .json({ success: false, message: 'الموظف غير موجود' });
+        }
+        const hhmm = /^\d{1,2}:\d{2}$/;
+        const insReq = new sql.Request();
+        const ins = await insReq
+            .input('empId', sql.Int, emp.ID)
+            .input('date', sql.Date, date)
+            .input('type', sql.VarChar(20), type)
+            .input('from', sql.VarChar(5), fromTime && hhmm.test(fromTime) ? fromTime : null)
+            .input('to', sql.VarChar(5), toTime && hhmm.test(toTime) ? toTime : null)
+            .input('minutes', sql.Int, minutes ? parseInt(minutes, 10) : null)
+            .input('reason', sql.NVarChar(255), String(reason).trim())
+            .query(`
+                INSERT INTO tbl_PermissionRequest
+                    (EmpID, RequestDate, PermType, FromTime, ToTime, Minutes, Reason)
+                VALUES (@empId, @date, @type, @from, @to, @minutes, @reason);
+                SELECT CAST(SCOPE_IDENTITY() AS int) AS NewID;
+            `);
+        const newId = ins.recordset[0]?.NewID ?? null;
+
+        await auditLog('Add', 'tbl_PermissionRequest', newId, null, {
+            _editor: emp.empName,
+            EmpID: emp.ID, RequestDate: date,
+            PermType: PERM_TYPE_LABELS[type], Reason: String(reason).trim(),
+        });
+
+        const managers = await managerUsers();
+        await notifyUsers(
+            managers,
+            'طلب إذن جديد',
+            `${emp.empName} طلب إذن ${PERM_TYPE_LABELS[type]} بتاريخ ${date}`,
+            'PermissionRequest'
+        );
+
+        res.json({ success: true, message: 'تم إرسال طلب الإذن إلى مديرك' });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+};
+
+exports.listMyPermissions = async (req, res) => {
+    try {
+        const empId = parseInt(req.query.empId, 10);
+        if (!empId) {
+            return res
+                .status(400)
+                .json({ success: false, message: 'رقم الموظف مفقود' });
+        }
+        const request = new sql.Request();
+        const result = await request
+            .input('empId', sql.Int, empId)
+            .query(`
+                SELECT TOP 50 RequestID,
+                       CONVERT(varchar(10), RequestDate, 23) AS RequestDate,
+                       PermType, FromTime, ToTime, Minutes, Reason,
+                       Status, DecidedBy,
+                       CONVERT(varchar(16), DecidedAt, 120) AS DecidedAt
+                FROM tbl_PermissionRequest
+                WHERE EmpID = @empId
+                ORDER BY RequestID DESC
+            `);
+        res.json({ success: true, data: result.recordset });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+};
+
+exports.listPermissions = async (req, res) => {
+    try {
+        const status = (req.query.status || 'pending').toString();
+        const request = new sql.Request();
+        request.input('status', sql.VarChar(10), status);
+        const result = await request.query(`
+            SELECT TOP 100 p.RequestID,
+                   CONVERT(varchar(10), p.RequestDate, 23) AS RequestDate,
+                   p.PermType, p.FromTime, p.ToTime, p.Minutes, p.Reason,
+                   p.Status, p.DecidedBy,
+                   p.EmpID, e.empName, b.branchName
+            FROM tbl_PermissionRequest p
+            INNER JOIN tbl_empolyee e ON e.ID = p.EmpID
+            LEFT JOIN tbl_Branch b ON b.IDbranch = e.BranchID
+            WHERE (@status = 'all' OR p.Status = @status)
+            ORDER BY CASE WHEN p.Status = 'pending' THEN 0 ELSE 1 END,
+                     p.RequestID DESC
+        `);
+        res.json({ success: true, data: result.recordset });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+};
+
+exports.decidePermission = async (req, res) => {
+    try {
+        const id = parseInt(req.params.id, 10);
+        const { status, byName } = req.body || {};
+        if (status !== 'approved' && status !== 'rejected') {
+            return res
+                .status(400)
+                .json({ success: false, message: 'قرار غير صحيح' });
+        }
+        const updReq = new sql.Request();
+        const upd = await updReq
+            .input('id', sql.Int, id)
+            .input('status', sql.VarChar(10), status)
+            .input('byName', sql.NVarChar(100), byName || '')
+            .query(`
+                UPDATE tbl_PermissionRequest
+                SET Status = @status, DecidedBy = @byName,
+                    DecidedAt = ${EGYPT_TS}
+                WHERE RequestID = @id AND Status = 'pending';
+                SELECT p.EmpID, p.PermType,
+                       CONVERT(varchar(10), p.RequestDate, 23) AS RequestDate,
+                       e.empName
+                FROM tbl_PermissionRequest p
+                INNER JOIN tbl_empolyee e ON e.ID = p.EmpID
+                WHERE p.RequestID = @id;
+            `);
+        const updatedCount = (upd.rowsAffected && upd.rowsAffected[0]) || 0;
+        const info = upd.recordsets[upd.recordsets.length - 1][0];
+        if (!info) {
+            return res
+                .status(404)
+                .json({ success: false, message: 'الطلب غير موجود' });
+        }
+        if (updatedCount === 0) {
+            return res.status(409).json({
+                success: false,
+                message: 'تم البت في هذا الطلب من قبل',
+            });
+        }
+
+        await auditLog('Update', 'tbl_PermissionRequest', id, null, {
+            _editor: byName || null,
+            EmpID: info.EmpID, empName: info.empName,
+            PermType: PERM_TYPE_LABELS[info.PermType] || info.PermType,
+            RequestDate: info.RequestDate,
+            Decision: status === 'approved' ? 'معتمد' : 'مرفوض',
+        });
+
+        const empUsers = await userForEmployee(info.EmpID);
+        await notifyUsers(
+            empUsers,
+            status === 'approved' ? 'تم اعتماد إذنك' : 'تم رفض إذنك',
+            `إذن ${PERM_TYPE_LABELS[info.PermType] || ''} بتاريخ ${info.RequestDate} — ${status === 'approved' ? 'تم اعتماده' : 'تم رفضه'} بواسطة ${byName || 'الإدارة'}`,
+            'PermissionDecision'
+        );
+
+        res.json({
+            success: true,
+            message: status === 'approved' ? 'تم اعتماد الإذن' : 'تم رفض الإذن',
+        });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });
     }

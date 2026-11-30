@@ -400,6 +400,22 @@ const getUserById = async (req, res) => {
 };
 
 // ➕ إنشاء مستخدم جديد + حفظ صلاحياته
+
+// 📋 كتابة سجل المراجعة — خطؤها لا يُفشل العملية أبدًا
+const auditUserAction = async (action, recordId, oldObj, newObj) => {
+    try {
+        const r = new sql.Request();
+        r.input('rec', sql.Int, recordId ?? null);
+        r.input('old', sql.NVarChar, oldObj ? JSON.stringify(oldObj) : null);
+        r.input('new', sql.NVarChar, newObj ? JSON.stringify(newObj) : null);
+        await r.query(`
+            INSERT INTO tbl_AuditLog (UserID, ActionType, TableName, RecordID, OldValues, NewValues, Timestamp)
+            VALUES (NULL, '${action}', 'tbl_users', @rec, @old, @new,
+                    GETUTCDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Egypt Standard Time')
+        `);
+    } catch (e) { console.error('audit log failed (users):', e.message); }
+};
+
 const createUser = async (req, res) => {
     const { UserName, Password, FullName, Mail, Role, EmpID, IsActive, permissions } = req.body;
 
@@ -437,6 +453,12 @@ const createUser = async (req, res) => {
 
         // 3️⃣ حفظ الصلاحيات
         await savePermissions(newUserId, permissions);
+
+        await auditUserAction('Add', newUserId, null, {
+            _editor: req.body.actorName || null,
+            UserName, FullName: FullName || null, Role: Role || null,
+            EmpID: EmpID || null, IsActive: IsActive !== false,
+        });
 
         res.status(201).json({
             success: true,
@@ -503,6 +525,14 @@ const updateUser = async (req, res) => {
             await savePermissions(id, permissions);
         }
 
+        await auditUserAction('Update', parseInt(id, 10), null, {
+            _editor: req.body.actorName || null,
+            UserName, FullName: FullName || null, Role: Role || null,
+            EmpID: EmpID || null, IsActive: IsActive !== false,
+            PasswordChanged: !!(Password && Password.trim() !== ''),
+            PermissionsChanged: Array.isArray(permissions),
+        });
+
         res.status(200).json({ success: true, message: 'تم تحديث المستخدم بنجاح' });
     } catch (err) {
         console.error('updateUser error:', err);
@@ -528,6 +558,12 @@ const toggleUserActive = async (req, res) => {
             return res.status(404).json({ success: false, message: 'المستخدم غير موجود' });
         }
 
+        await auditUserAction('Update', parseInt(id, 10), null, {
+            _editor: (req.body && req.body.actorName) || null,
+            IsActive: !!IsActive,
+            _section: 'تفعيل/تعطيل الحساب',
+        });
+
         res.status(200).json({
             success: true,
             message: IsActive ? 'تم تفعيل المستخدم' : 'تم تعطيل المستخدم'
@@ -543,6 +579,12 @@ const deleteUser = async (req, res) => {
     const { id } = req.params;
 
     try {
+        const snapReq = new sql.Request();
+        snapReq.input('uid', sql.Int, id);
+        const snap = await snapReq.query(
+            `SELECT UserName, FullName, Role FROM tbl_users WHERE UserId = @uid`
+        );
+
         const request = new sql.Request();
         request.input('uid', sql.Int, id);
 
@@ -553,6 +595,10 @@ const deleteUser = async (req, res) => {
         if (result.rowsAffected[0] === 0) {
             return res.status(404).json({ success: false, message: 'المستخدم غير موجود' });
         }
+
+        await auditUserAction('Delete', parseInt(id, 10),
+            snap.recordset[0] || null,
+            { _editor: (req.body && req.body.actorName) || (req.query && req.query.actorName) || null });
 
         res.status(200).json({ success: true, message: 'تم حذف المستخدم بنجاح' });
     } catch (err) {

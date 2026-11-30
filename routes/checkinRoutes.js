@@ -15,5 +15,9 @@ router.post('/manual', controller.manualEntry);           // تسجيل يدوي
 router.get('/day', controller.getDay);                    // عرض يوم لفرع
 router.get('/employees/:id/rights', controller.getRights);   // حقوق حضور موظف
 router.put('/employees/:id/rights', controller.updateRights); // تعديل الحقوق
+router.post('/permissions', controller.createPermission);      // طلب إذن جديد
+router.get('/permissions/mine', controller.listMyPermissions); // طلبات موظف
+router.get('/permissions', controller.listPermissions);        // طلبات للمدير
+router.post('/permissions/:id/decide', controller.decidePermission); // اعتماد/رفض
 
 module.exports = router;

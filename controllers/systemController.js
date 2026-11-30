@@ -4,12 +4,16 @@ const { sql } = require('../config/db');
 //    يمكن التصفية اختياريًا: ?table=tbl_Child&recordId=42 لسجل جهة بعينها
 const getAuditLogs = async (req, res) => {
     try {
-        const { table, recordId } = req.query || {};
+        const { table, recordId, action } = req.query || {};
         const request = new sql.Request();
         let where = '';
         if (table) {
             request.input('tbl', sql.NVarChar, String(table));
             where += ' AND TableName = @tbl';
+        }
+        if (action) {
+            request.input('act', sql.NVarChar, String(action));
+            where += ' AND ActionType = @act';
         }
         const rec = parseInt(recordId, 10);
         if (rec > 0) {

@@ -245,7 +245,7 @@ const createNewChild = async (req, res) => {
         request.input('diapers', sql.Bit, WearDiapers);
         request.input('user', sql.VarChar, userAdd);
 
-        await request.query(`
+        const insertResult = await request.query(`
             INSERT INTO tbl_Child 
             (FullNameArabic, FullNameEnglish, NationalID, birthDate, Age, Branch, Status,
              FatherName, FatherMobile1, MotherName, MotherMobile1, ResidenceAddress,
@@ -255,8 +255,25 @@ const createNewChild = async (req, res) => {
             (@nameAr, @nameEn, @nid, @bdate, @age, @branch, @status,
              @fName, @fMob, @mName, @mMob, @addr,
              @eName, @eMob, @notes, @allergies,
-             @fullTime, @sports, @diapers, @user, SYSDATETIMEOFFSET() AT TIME ZONE 'Egypt Standard Time')
+             @fullTime, @sports, @diapers, @user, SYSDATETIMEOFFSET() AT TIME ZONE 'Egypt Standard Time');
+            SELECT CAST(SCOPE_IDENTITY() AS int) AS NewID;
         `);
+
+        // 📋 سجل المراجعة: تسجيل الإضافة (خطؤه لا يُفشل الحفظ أبدًا)
+        try {
+            const auditReq = new sql.Request();
+            auditReq.input('rec', sql.Int, insertResult.recordset[0]?.NewID ?? null);
+            auditReq.input('new', sql.NVarChar, JSON.stringify({
+                _editor: userAdd || null,
+                FullNameArabic, Branch, FatherName, FatherMobile1,
+                MotherName, MotherMobile1, ResidenceAddress, Notes, Allergies,
+            }));
+            await auditReq.query(`
+                INSERT INTO tbl_AuditLog (UserID, ActionType, TableName, RecordID, OldValues, NewValues, Timestamp)
+                VALUES (NULL, 'Add', 'tbl_Child', @rec, NULL, @new,
+                        GETUTCDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Egypt Standard Time')
+            `);
+        } catch (e) { console.error('audit log failed (child add):', e.message); }
 
         res.status(201).json({ message: 'تم حفظ ملف الطفل الجديد بنجاح ✅' });
 
@@ -385,14 +402,34 @@ const updateChild = async (req, res) => {
 // 5. دالة حذف طفل (DELETE)
 const deleteChild = async (req, res) => {
     const { id } = req.params;
+    const editorName = (req.body && req.body.userEdit) || null;
 
     try {
+        const snapReq = new sql.Request();
+        snapReq.input('id', sql.Int, id);
+        const snap = await snapReq.query(
+            'SELECT FullNameArabic, Branch, FatherMobile1, MotherMobile1 FROM tbl_Child WHERE ID_Child = @id'
+        );
+
         const request = new sql.Request();
         request.input('id', sql.Int, id);
 
         const result = await request.query('DELETE FROM tbl_Child WHERE ID_Child = @id');
 
         if (result.rowsAffected[0] > 0) {
+            // 📋 سجل المراجعة: تسجيل الحذف (خطؤه لا يُفشل الحذف أبدًا)
+            try {
+                const auditReq = new sql.Request();
+                auditReq.input('rec', sql.Int, parseInt(id, 10));
+                auditReq.input('old', sql.NVarChar, snap.recordset[0] ? JSON.stringify(snap.recordset[0]) : null);
+                auditReq.input('new', sql.NVarChar, JSON.stringify({ _editor: editorName }));
+                await auditReq.query(`
+                    INSERT INTO tbl_AuditLog (UserID, ActionType, TableName, RecordID, OldValues, NewValues, Timestamp)
+                    VALUES (NULL, 'Delete', 'tbl_Child', @rec, @old, @new,
+                            GETUTCDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Egypt Standard Time')
+                `);
+            } catch (e) { console.error('audit log failed (child delete):', e.message); }
+
             res.status(200).json({ message: 'تم حذف الطفل بنجاح 🗑️' });
         } else {
             res.status(404).json({ message: 'الطفل غير موجود' });
