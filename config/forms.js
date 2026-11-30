@@ -68,6 +68,10 @@ const FORMS = [
     { fname: 'frm_Managment',         title: 'الإدارات',                   category: 'الإعدادات' },
     { fname: 'frm_company',           title: 'بيانات الحضانة',             category: 'الإعدادات' },
     { fname: 'frm_AdminNotifications', title: 'إشعارات النظام (أدمن)',     category: 'الإعدادات' },
+    // ─────────────── المخازن ───────────────
+    { fname: 'frm_Items',             title: 'الأصناف',                    category: 'المخازن' },
+    { fname: 'frm_Stock',             title: 'المخزون الحالي',             category: 'المخازن' },
+    { fname: 'frm_OpeningStock',      title: 'الجرد الافتتاحي',            category: 'المخازن' },
     { fname: 'frm_salesPolo',         title: 'مبيعات التيشيرتات',          category: 'الإعدادات' },
 ];
 
