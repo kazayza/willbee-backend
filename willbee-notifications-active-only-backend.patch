@@ -1,0 +1,33 @@
+diff --git a/controllers/systemController.js b/controllers/systemController.js
+index ad35aa1..ba28579 100644
+--- a/controllers/systemController.js
++++ b/controllers/systemController.js
+@@ -87,6 +87,7 @@ const sendNotificationByRole = async (req, res) => {
+             SELECT UserId, fcm_token, FullName
+             FROM tbl_users 
+             WHERE Role = @role
++              AND IsActive = 1
+               AND fcm_token IS NOT NULL 
+               AND fcm_token != ''
+         `);
+@@ -153,6 +154,7 @@ const getAllUsersForNotification = async (req, res) => {
+         const result = await sql.query(`
+             SELECT UserId, UserName, FullName, Role, fcm_token
+             FROM tbl_users
++            WHERE IsActive = 1
+             ORDER BY FullName ASC
+         `);
+         res.status(200).json({
+diff --git a/controllers/userController.js b/controllers/userController.js
+index 8205c8b..7889d49 100644
+--- a/controllers/userController.js
++++ b/controllers/userController.js
+@@ -249,7 +249,7 @@ const sendNotificationToAll = async (req, res) => {
+ 
+         const result = await request.query(`
+             SELECT fcm_token FROM tbl_users 
+-            WHERE fcm_token IS NOT NULL AND fcm_token != ''
++            WHERE IsActive = 1 AND fcm_token IS NOT NULL AND fcm_token != ''
+         `);
+ 
+         if (result.recordset.length === 0) {
