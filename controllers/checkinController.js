@@ -500,6 +500,13 @@ exports.getStatus = async (req, res) => {
                        cb.branchName AS CheckinBranchName
                 FROM tbl_AttendanceLog l
                 LEFT JOIN tbl_Branch cb ON cb.IDbranch = l.CheckinBranchID
+                LEFT JOIN (
+                    SELECT lr.EmpID, lt.TypeName
+                    FROM tbl_LeaveRequest lr
+                    JOIN tbl_LeaveType lt ON lt.LeaveTypeID = lr.LeaveTypeID
+                    WHERE lr.Status = 'approved'
+                      AND @date BETWEEN lr.StartDate AND lr.EndDate
+                ) lv ON lv.EmpID = e.ID
                 WHERE l.EmpID = @empId AND l.LogDate = @today
             `);
 
@@ -925,7 +932,8 @@ exports.getDay = async (req, res) => {
                        CONVERT(varchar(5), l.CheckOutTime, 108) AS CheckOutTime,
                        l.LateMinutes, l.EarlyLeaveMinutes, l.Method,
                        l.ManualReason, p.PermType AS ApprovedPermission,
-                       cb.branchName AS CheckinBranchName
+                       cb.branchName AS CheckinBranchName,
+                       lv.TypeName AS ApprovedLeave
                 FROM tbl_empolyee e
                 LEFT JOIN tbl_AttendanceLog l
                        ON l.EmpID = e.ID AND l.LogDate = @date
@@ -943,8 +951,10 @@ exports.getDay = async (req, res) => {
             present: rows.filter((r) => r.CheckInTime).length,
             checkedOut: rows.filter((r) => r.CheckOutTime).length,
             absent: rows.filter(
-                (r) => !r.CheckInTime && !r.ExemptFromAttendance
+                (r) =>
+                    !r.CheckInTime && !r.ExemptFromAttendance && !r.ApprovedLeave
             ).length,
+            onLeave: rows.filter((r) => r.ApprovedLeave).length,
             exempt: rows.filter((r) => r.ExemptFromAttendance).length,
             late: rows.filter((r) => (r.LateMinutes || 0) > 0).length,
         };

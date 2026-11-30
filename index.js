@@ -55,6 +55,7 @@ app.use('/api/campaigns', require('./routes/campaignRoutes'));
 app.use('/api/notifications', require('./routes/notificationRoutes'));
 app.use('/api/attachments', require('./routes/attachmentRoutes'));
 app.use('/api/checkin', require('./routes/checkinRoutes'));
+app.use('/api/leaves', require('./routes/leaveRoutes'));
 app.use('/api/emp-attendance', require('./routes/employeeAttendanceRoutes'));
 app.use('/api/child-payments', require('./routes/childPaymentRoutes'));
 app.use('/api/interactions', require('./routes/interactionRoutes'));
