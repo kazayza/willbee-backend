@@ -1,10 +1,24 @@
 const { sql } = require('../config/db');
 
 // 1. عرض سجل المراقبة (Audit Log) - للمدير فقط
+//    يمكن التصفية اختياريًا: ?table=tbl_Child&recordId=42 لسجل جهة بعينها
 const getAuditLogs = async (req, res) => {
     try {
-        const result = await sql.query(`
-            SELECT TOP 100 * FROM tbl_AuditLog 
+        const { table, recordId } = req.query || {};
+        const request = new sql.Request();
+        let where = '';
+        if (table) {
+            request.input('tbl', sql.NVarChar, String(table));
+            where += ' AND TableName = @tbl';
+        }
+        const rec = parseInt(recordId, 10);
+        if (rec > 0) {
+            request.input('rec', sql.Int, rec);
+            where += ' AND RecordID = @rec';
+        }
+        const result = await request.query(`
+            SELECT TOP 200 * FROM tbl_AuditLog
+            WHERE 1 = 1 ${where}
             ORDER BY Timestamp DESC
         `);
         res.status(200).json(result.recordset);

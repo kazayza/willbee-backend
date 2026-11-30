@@ -318,8 +318,21 @@ const updateChild = async (req, res) => {
         }
         request.input('age', sql.SmallInt, finalAge);
 
+        // 📋 سجل المراجعة: لقطة القيم الحالية قبل التعديل
+        let oldSnapshot = null;
+        try {
+            const snapReq = new sql.Request();
+            snapReq.input('id', sql.Int, id);
+            const snap = await snapReq.query(`
+                SELECT FullNameArabic, Branch, FatherName, FatherMobile1,
+                       MotherName, MotherMobile1, ResidenceAddress, Notes, Allergies
+                FROM tbl_Child WHERE ID_Child = @id
+            `);
+            if (snap.recordset.length > 0) oldSnapshot = snap.recordset[0];
+        } catch (e) { /* تجاهل: التعديل أهم من اللقطة */ }
+
         await request.query(`
-            UPDATE tbl_Child 
+            UPDATE tbl_Child
             SET 
                 FullNameArabic = @nameAr,
                 FullNameEnglish = @nameEn,
@@ -343,6 +356,23 @@ const updateChild = async (req, res) => {
                 editTime = SYSDATETIMEOFFSET() AT TIME ZONE 'Egypt Standard Time'
             WHERE ID_Child = @id
         `);
+
+        // 📋 سجل المراجعة: تسجيل التعديل (خطؤه لا يُفشل التعديل أبدًا)
+        try {
+            const auditReq = new sql.Request();
+            auditReq.input('rec', sql.Int, parseInt(id, 10));
+            auditReq.input('old', sql.NVarChar, oldSnapshot ? JSON.stringify(oldSnapshot) : null);
+            auditReq.input('new', sql.NVarChar, JSON.stringify({
+                _editor: userEdit || null,
+                FullNameArabic, Branch, FatherName, FatherMobile1,
+                MotherName, MotherMobile1, ResidenceAddress, Notes, Allergies,
+            }));
+            await auditReq.query(`
+                INSERT INTO tbl_AuditLog (UserID, ActionType, TableName, RecordID, OldValues, NewValues, Timestamp)
+                VALUES (NULL, 'Update', 'tbl_Child', @rec, @old, @new,
+                        GETUTCDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Egypt Standard Time')
+            `);
+        } catch (e) { console.error('audit log failed (child update):', e.message); }
 
         res.status(200).json({ message: 'تم تعديل بيانات الطفل بنجاح ✅' });
 

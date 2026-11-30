@@ -175,8 +175,20 @@ const updateEmployee = async (req, res) => {
         request.input('stat', sql.Bit, empstatus);
         request.input('user', sql.VarChar, userEdit);
 
+        // 📋 سجل المراجعة: لقطة القيم الحالية قبل التعديل
+        let oldSnapshot = null;
+        try {
+            const snapReq = new sql.Request();
+            snapReq.input('id', sql.Int, id);
+            const snap = await snapReq.query(`
+                SELECT empName, mobile1, mobile2, email, job, BranchID, empstatus, notes
+                FROM tbl_empolyee WHERE ID = @id
+            `);
+            if (snap.recordset.length > 0) oldSnapshot = snap.recordset[0];
+        } catch (e) { /* تجاهل: التعديل أهم من اللقطة */ }
+
         await request.query(`
-            UPDATE tbl_empolyee 
+            UPDATE tbl_empolyee
             SET 
                 empName = @name,
                 mobile1 = @mob1,
@@ -197,6 +209,23 @@ const updateEmployee = async (req, res) => {
                 editTime = GETDATE()
             WHERE ID = @id
         `);
+
+        // 📋 سجل المراجعة: تسجيل التعديل (خطؤه لا يُفشل التعديل أبدًا)
+        try {
+            const auditReq = new sql.Request();
+            auditReq.input('rec', sql.Int, parseInt(id, 10));
+            auditReq.input('old', sql.NVarChar, oldSnapshot ? JSON.stringify(oldSnapshot) : null);
+            auditReq.input('new', sql.NVarChar, JSON.stringify({
+                _editor: userEdit || null,
+                empName, mobile1, mobile2, email, job,
+                BranchID: branchId, empstatus, notes,
+            }));
+            await auditReq.query(`
+                INSERT INTO tbl_AuditLog (UserID, ActionType, TableName, RecordID, OldValues, NewValues, Timestamp)
+                VALUES (NULL, 'Update', 'tbl_empolyee', @rec, @old, @new,
+                        GETUTCDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Egypt Standard Time')
+            `);
+        } catch (e) { console.error('audit log failed (employee update):', e.message); }
 
         res.status(200).json({ message: 'تم تعديل البيانات بنجاح ✅' });
 

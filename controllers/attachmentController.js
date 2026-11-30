@@ -267,4 +267,51 @@ const deleteAttachment = async (req, res) => {
     }
 };
 
-module.exports = { presignUpload, saveAttachment, listAttachments, deleteAttachment };
+// 5) صور شخصية جماعية للقوائم — رابط عرض لكل جهة في طلب واحد
+const photosBatch = async (req, res) => {
+    try {
+        const { ownerType, ids } = req.query || {};
+        if (!OWNER_TYPES.includes(ownerType)) {
+            return res.status(400).json({ success: false, message: 'نوع الجهة غير صحيح' });
+        }
+        const idList = String(ids || '')
+            .split(',')
+            .map((s) => parseInt(s, 10))
+            .filter((n) => n > 0)
+            .slice(0, 300);
+        if (idList.length === 0) {
+            return res.status(200).json({ success: true, data: {} });
+        }
+
+        const request = new sql.Request();
+        const params = idList.map((n, i) => {
+            request.input('id' + i, sql.Int, n);
+            return '@id' + i;
+        });
+        const result = await request.query(`
+            SELECT OwnerID, ObjectKey FROM tbl_Attachment
+            WHERE OwnerType = '${ownerType}' AND Category = 'photo'
+              AND OwnerID IN (${params.join(',')})
+        `);
+
+        const data = {};
+        if (storageReady()) {
+            for (const row of result.recordset) {
+                try {
+                    data[row.OwnerID] = await getSignedUrl(
+                        getS3(),
+                        new GetObjectCommand({ Bucket: bucket(), Key: row.ObjectKey }),
+                        { expiresIn: 3600 }
+                    );
+                } catch (e) { /* تخطي هذا الصف */ }
+            }
+        }
+
+        res.status(200).json({ success: true, data });
+    } catch (err) {
+        console.error('photosBatch error:', err);
+        res.status(500).json({ success: false, message: 'خطأ في جلب الصور', error: err.message });
+    }
+};
+
+module.exports = { presignUpload, saveAttachment, listAttachments, deleteAttachment, photosBatch };
