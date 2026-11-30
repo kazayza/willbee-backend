@@ -500,13 +500,6 @@ exports.getStatus = async (req, res) => {
                        cb.branchName AS CheckinBranchName
                 FROM tbl_AttendanceLog l
                 LEFT JOIN tbl_Branch cb ON cb.IDbranch = l.CheckinBranchID
-                LEFT JOIN (
-                    SELECT lr.EmpID, lt.TypeName
-                    FROM tbl_LeaveRequest lr
-                    JOIN tbl_LeaveType lt ON lt.LeaveTypeID = lr.LeaveTypeID
-                    WHERE lr.Status = 'approved'
-                      AND @date BETWEEN lr.StartDate AND lr.EndDate
-                ) lv ON lv.EmpID = e.ID
                 WHERE l.EmpID = @empId AND l.LogDate = @today
             `);
 
@@ -941,6 +934,13 @@ exports.getDay = async (req, res) => {
                 LEFT JOIN tbl_PermissionRequest p
                        ON p.EmpID = e.ID AND p.RequestDate = @date
                       AND p.Status = 'approved'
+                LEFT JOIN (
+                    SELECT lr.EmpID, lt.TypeName
+                    FROM tbl_LeaveRequest lr
+                    JOIN tbl_LeaveType lt ON lt.LeaveTypeID = lr.LeaveTypeID
+                    WHERE lr.Status = 'approved'
+                      AND @date BETWEEN lr.StartDate AND lr.EndDate
+                ) lv ON lv.EmpID = e.ID
                 WHERE e.BranchID = @branchId AND ISNULL(e.empstatus, 1) = 1
                 ORDER BY e.empName
             `);
