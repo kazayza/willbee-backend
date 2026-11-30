@@ -391,25 +391,69 @@ exports.adjustBalance = async (req, res) => {
     }
 };
 
-// ترحيل متبقي عام إلى العام التالي بحد كل نوع الأقصى
+// ترحيل متبقي عام إلى العام التالي بحد كل نوع الأقصى.
+// اختياريًا: لموظفين محددين فقط (empIds)، وبشرط حد أدنى لمدة
+// الخدمة (minServiceMonths): من لم يكملها يُنشأ رصيده الجديد
+// بالمستحق فقط ومرحّل صفر — ومن لا تاريخ تعيين له يُرحَّل له.
 exports.rollover = async (req, res) => {
     try {
-        const fromYear = parseInt((req.body || {}).fromYear, 10);
-        const byName = (req.body || {}).byName;
+        const body = req.body || {};
+        const fromYear = parseInt(body.fromYear, 10);
+        const byName = body.byName;
+        const minMonths = Math.max(0, parseInt(body.minServiceMonths, 10) || 0);
+        const empIds = Array.isArray(body.empIds)
+            ? body.empIds.map((x) => parseInt(x, 10)).filter((x) => x > 0)
+            : [];
         if (!fromYear) {
             return res
                 .status(400)
                 .json({ success: false, message: 'حدد عام الترحيل منه' });
         }
         const toYear = fromYear + 1;
+        const empFilter =
+            empIds.length > 0
+                ? `AND b.EmpID IN (${empIds.join(',')})`
+                : '';
+
+        // عدّ المستبعدين بشرط الخدمة قبل التنفيذ (للإبلاغ الشفاف)
+        let skippedByTenure = 0;
+        if (minMonths > 0) {
+            const cReq = new sql.Request();
+            const cRes = await cReq
+                .input('fromYear', sql.Int, fromYear)
+                .input('toYear', sql.Int, toYear)
+                .input('minMonths', sql.Int, minMonths)
+                .query(`
+                    SELECT COUNT(*) AS Cnt
+                    FROM tbl_LeaveBalance b
+                    JOIN tbl_LeaveType t ON t.LeaveTypeID = b.LeaveTypeID
+                    JOIN tbl_empolyee e ON e.ID = b.EmpID
+                    WHERE b.Year = @fromYear AND t.IsActive = 1
+                      AND t.MaxCarryOver > 0
+                      AND (b.Entitled + b.CarriedOver - b.UsedDays) > 0
+                      AND e.jobdate IS NOT NULL
+                      AND e.jobdate > DATEADD(month, -@minMonths, DATEFROMPARTS(@toYear, 1, 1))
+                      ${empFilter}
+                      AND NOT EXISTS (
+                          SELECT 1 FROM tbl_LeaveBalance n
+                          WHERE n.EmpID = b.EmpID AND n.Year = @toYear
+                            AND n.LeaveTypeID = b.LeaveTypeID)
+                `);
+            skippedByTenure = cRes.recordset[0]?.Cnt || 0;
+        }
+
         const r = new sql.Request();
         const result = await r
             .input('fromYear', sql.Int, fromYear)
             .input('toYear', sql.Int, toYear)
+            .input('minMonths', sql.Int, minMonths)
             .query(`
                 INSERT INTO tbl_LeaveBalance (EmpID, Year, LeaveTypeID, Entitled, CarriedOver, UsedDays)
                 SELECT b.EmpID, @toYear, b.LeaveTypeID, t.DefaultDays,
                        CASE
+                           WHEN @minMonths > 0 AND e.jobdate IS NOT NULL
+                                AND e.jobdate > DATEADD(month, -@minMonths, DATEFROMPARTS(@toYear, 1, 1))
+                               THEN 0
                            WHEN (b.Entitled + b.CarriedOver - b.UsedDays) < 0 THEN 0
                            WHEN (b.Entitled + b.CarriedOver - b.UsedDays) > t.MaxCarryOver
                                THEN t.MaxCarryOver
@@ -418,7 +462,9 @@ exports.rollover = async (req, res) => {
                        0
                 FROM tbl_LeaveBalance b
                 JOIN tbl_LeaveType t ON t.LeaveTypeID = b.LeaveTypeID
+                JOIN tbl_empolyee e ON e.ID = b.EmpID
                 WHERE b.Year = @fromYear AND t.IsActive = 1
+                  ${empFilter}
                   AND NOT EXISTS (
                       SELECT 1 FROM tbl_LeaveBalance n
                       WHERE n.EmpID = b.EmpID AND n.Year = @toYear
@@ -430,15 +476,21 @@ exports.rollover = async (req, res) => {
             FromYear: fromYear,
             ToYear: toYear,
             CreatedRows: created,
+            MinServiceMonths: minMonths,
+            SelectedOnly: empIds.length > 0,
+            SkippedByTenure: skippedByTenure,
             _editor: byName || null,
         });
         res.json({
             success: true,
             message:
                 created > 0
-                    ? `تم ترحيل الأرصدة إلى عام ${toYear} (${created} رصيدًا)`
+                    ? `تم ترحيل الأرصدة إلى عام ${toYear} (${created} رصيدًا)` +
+                      (skippedByTenure > 0
+                          ? ` — واستُبعد ${skippedByTenure} رصيدًا من الترحيل لعدم اكتمال مدة الخدمة (أُنشئ بالمستحق فقط)`
+                          : '')
                     : `أرصدة عام ${toYear} موجودة من قبل — لم يُرحَّل شيء جديد`,
-            data: { toYear, created },
+            data: { toYear, created, skippedByTenure },
         });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });
