@@ -1,5 +1,41 @@
 const { sql } = require('../config/db');
 const stock = require('../utils/stock');
+const { createAndPushNotification } = require('./notificationController');
+
+// 🔔 إشعار الأدمن + مستخدمي فرع معيّن (المربوطين بموظفين فيه) — للتحويلات
+const notifyBranchAndAdmins = async (branchId, title, message, relatedId) => {
+    try {
+        const r = new sql.Request();
+        r.input('b', sql.Int, branchId);
+        const res = await r.query(`
+            SELECT DISTINCT u.UserId FROM tbl_users u
+            LEFT JOIN tbl_empolyee e ON e.ID = u.EmpID
+            WHERE ISNULL(u.IsActive, 1) = 1 AND (u.Role = 'Admin' OR e.BranchID = @b)
+        `);
+        for (const u of res.recordset) {
+            await createAndPushNotification(u.UserId, title, message, 'Inventory', 'transfer', relatedId);
+        }
+    } catch (e) {
+        console.error('transfer notify failed:', e.message);
+    }
+};
+
+// أسماء فرعين + بيانات صنف لرسائل الإشعارات
+const transferNames = async (variantId, fromBranchId, toBranchId) => {
+    const vi = await stock.getVariantItem(null, variantId);
+    const r = new sql.Request();
+    r.input('f', sql.Int, fromBranchId);
+    r.input('t', sql.Int, toBranchId);
+    const res = await r.query(`
+        SELECT (SELECT branchName FROM tbl_Branch WHERE IDbranch = @f) AS FromName,
+               (SELECT branchName FROM tbl_Branch WHERE IDbranch = @t) AS ToName
+    `);
+    return {
+        itemLabel: vi ? `${vi.ItemName} — ${vi.VariantLabel}` : 'صنف',
+        fromName: res.recordset[0]?.FromName || '',
+        toName: res.recordset[0]?.ToName || '',
+    };
+};
 
 // ═══════════════════════════════════════════════════════════════
 // 📦 المخازن — المرحلة 1: الأصناف ومتغيراتها + الجرد الافتتاحي
@@ -347,6 +383,12 @@ exports.createTransfer = async (req, res) => {
         });
         await tx.commit();
         await auditLog('Add', 'tbl_StockTransfer', transferId, null, { variantId, fromBranchId, toBranchId, qty });
+        // 🔔 إشعار فرع الاستلام والأدمن بوجود تحويل في الطريق
+        const names = await transferNames(variantId, fromBranchId, toBranchId);
+        await notifyBranchAndAdmins(toBranchId,
+            '🔁 تحويل مخزون في الطريق إليكم',
+            `${names.itemLabel} • ${qty} قطعة من ${names.fromName} إلى ${names.toName} — بانتظار تأكيد الاستلام`,
+            transferId);
         res.status(201).json({ transferId, message: 'تم إرسال التحويل — بانتظار استلام الفرع المستلم' });
     } catch (err) {
         try { await tx.rollback(); } catch (_) {}
@@ -412,6 +454,13 @@ exports.receiveTransfer = async (req, res) => {
         `);
         await tx.commit();
         await auditLog('Update', 'tbl_StockTransfer', id, null, { received });
+        // 🔔 إشعار فرع الإرسال والأدمن بتأكيد الاستلام (والعجز إن وُجد)
+        const names2 = await transferNames(t.VariantID, t.FromBranchID, t.ToBranchID);
+        const short = t.QtySent - received;
+        await notifyBranchAndAdmins(t.FromBranchID,
+            short > 0 ? '⚠️ استلام تحويل بعجز' : '✅ تم استلام تحويل مخزون',
+            `${names2.itemLabel} • استلم ${names2.toName} ${received} من ${t.QtySent} قطعة${short > 0 ? ` — بعجز ${short} موثّق للمراجعة` : ''}`,
+            id);
         res.json({
             message: received === t.QtySent
                 ? 'تم استلام التحويل كاملًا'
