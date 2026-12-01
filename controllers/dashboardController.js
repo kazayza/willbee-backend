@@ -29,12 +29,39 @@ const getHomeStats = async (req, res) => {
             AND YEAR(e.expenseDate) = YEAR(GETDATE())
         `;
 
+        // 5️⃣ إيرادات الشهر الماضي (نطاق تاريخي صحيح عبر حدود السنة)
+        const prevIncomeQuery = `
+            SELECT SUM(incomeAmount) AS total
+            FROM tbl_incomeDetalis d
+            INNER JOIN tbl_income i ON d.IDincome = i.ID
+            WHERE i.incomeDate >= DATEADD(MONTH, DATEDIFF(MONTH, 0, GETDATE()) - 1, 0)
+            AND i.incomeDate < DATEADD(MONTH, DATEDIFF(MONTH, 0, GETDATE()), 0)
+        `;
+
+        // 6️⃣ مصروفات الشهر الماضي
+        const prevExpenseQuery = `
+            SELECT SUM(expenseAmount) AS total
+            FROM tbl_ExpensesDetalis d
+            INNER JOIN tbl_expenses e ON d.IDExpense = e.ID
+            WHERE e.expenseDate >= DATEADD(MONTH, DATEDIFF(MONTH, 0, GETDATE()) - 1, 0)
+            AND e.expenseDate < DATEADD(MONTH, DATEDIFF(MONTH, 0, GETDATE()), 0)
+        `;
+
+        // 7️⃣ أطفال جُدد سُجّلوا هذا الشهر
+        const newChildrenQuery = `
+            SELECT COUNT(*) AS count FROM tbl_Child
+            WHERE Addtime >= DATEADD(MONTH, DATEDIFF(MONTH, 0, GETDATE()), 0)
+        `;
+
         // تنفيذ الاستعلامات (ممكن ندمجهم بس كده أوضح للكود)
-        const [childRes, empRes, incRes, expRes] = await Promise.all([
+        const [childRes, empRes, incRes, expRes, prevIncRes, prevExpRes, newChildRes] = await Promise.all([
             sql.query(childrenQuery),
             sql.query(employeesQuery),
             sql.query(incomeQuery),
-            sql.query(expenseQuery)
+            sql.query(expenseQuery),
+            sql.query(prevIncomeQuery),
+            sql.query(prevExpenseQuery),
+            sql.query(newChildrenQuery)
         ]);
 
         // تجميع النتائج في شكل JSON بسيط
@@ -43,7 +70,10 @@ const getHomeStats = async (req, res) => {
             employeesCount: empRes.recordset[0].count || 0,
             monthlyIncome: incRes.recordset[0].total || 0,
             monthlyExpense: expRes.recordset[0].total || 0,
-            netProfit: (incRes.recordset[0].total || 0) - (expRes.recordset[0].total || 0) // صافي الربح
+            netProfit: (incRes.recordset[0].total || 0) - (expRes.recordset[0].total || 0), // صافي الربح
+            prevMonthlyIncome: prevIncRes.recordset[0].total || 0,
+            prevMonthlyExpense: prevExpRes.recordset[0].total || 0,
+            newChildrenThisMonth: newChildRes.recordset[0].count || 0
         };
 
         res.status(200).json(stats);
