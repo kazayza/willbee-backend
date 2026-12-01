@@ -1,0 +1,149 @@
+--- a/controllers/systemController.js
++++ b/controllers/systemController.js
+@@ -4,7 +4,17 @@
+ //    يمكن التصفية اختياريًا: ?table=tbl_Child&recordId=42 لسجل جهة بعينها
+ const getAuditLogs = async (req, res) => {
+     try {
+-        const { table, recordId, action } = req.query || {};
++        const { table, recordId, action, source } = req.query || {};
++        // المصدر: السجل الحي افتراضيًا، أو الأرشيف إن وُجد جدوله
++        let srcTable = 'tbl_AuditLog';
++        if (source === 'archive') {
++            const chk = await sql.query(
++                `SELECT OBJECT_ID('dbo.tbl_AuditLogArchive', 'U') AS oid`);
++            if (!chk.recordset[0] || chk.recordset[0].oid == null) {
++                return res.status(200).json([]);
++            }
++            srcTable = 'tbl_AuditLogArchive';
++        }
+         const request = new sql.Request();
+         let where = '';
+         if (table) {
+@@ -21,7 +31,7 @@
+             where += ' AND RecordID = @rec';
+         }
+         const result = await request.query(`
+-            SELECT TOP 200 * FROM tbl_AuditLog
++            SELECT TOP 200 * FROM ${srcTable}
+             WHERE 1 = 1 ${where}
+             ORDER BY Timestamp DESC
+         `);
+@@ -185,4 +195,104 @@
+     }
+ };
+ 
+-module.exports = { getAuditLogs, logAction, getFormNames, getManagementsWithCount, sendNotificationByRole, getAllUsersForNotification };
+\ No newline at end of file
++// ═══════════════════════════════════════════════════════════════
++// 📊 إحصائيات سجل المراجعة: الحي والأرشيف (للأدمن)
++// ═══════════════════════════════════════════════════════════════
++const getAuditStats = async (req, res) => {
++    try {
++        const live = await sql.query(`
++            SELECT COUNT(*) AS cnt, MIN(Timestamp) AS oldest FROM tbl_AuditLog
++        `);
++        let archiveCount = 0;
++        let archiveOldest = null;
++        const chk = await sql.query(
++            `SELECT OBJECT_ID('dbo.tbl_AuditLogArchive', 'U') AS oid`);
++        if (chk.recordset[0] && chk.recordset[0].oid != null) {
++            const arc = await sql.query(`
++                SELECT COUNT(*) AS cnt, MIN(Timestamp) AS oldest FROM tbl_AuditLogArchive
++            `);
++            archiveCount = arc.recordset[0].cnt || 0;
++            archiveOldest = arc.recordset[0].oldest || null;
++        }
++        res.status(200).json({
++            liveCount: live.recordset[0].cnt || 0,
++            liveOldest: live.recordset[0].oldest || null,
++            archiveCount,
++            archiveOldest
++        });
++    } catch (err) {
++        res.status(500).json({ error: err.message });
++    }
++};
++
++// ═══════════════════════════════════════════════════════════════
++// 🗄️ أرشفة سجل المراجعة (للأدمن): نقل ما هو أقدم من مدة الاحتفاظ
++// إلى tbl_AuditLogArchive داخل معاملة واحدة — نقل ثم حذف ذرّيًا،
++// وتُسجَّل عملية الأرشفة نفسها في السجل.
++// ═══════════════════════════════════════════════════════════════
++const archiveAuditLogs = async (req, res) => {
++    try {
++        let keepMonths = parseInt(req.body?.keepMonths, 10);
++        if (!Number.isFinite(keepMonths) || keepMonths < 1 || keepMonths > 120) {
++            keepMonths = 12;
++        }
++        const editor = (req.body?.editor || 'غير معروف').toString().slice(0, 100);
++
++        // إنشاء جدول الأرشيف عند أول استخدام بنفس بنية السجل + وقت الأرشفة
++        await sql.query(`
++            IF OBJECT_ID('dbo.tbl_AuditLogArchive', 'U') IS NULL
++            BEGIN
++                SELECT TOP 0 * INTO dbo.tbl_AuditLogArchive FROM dbo.tbl_AuditLog;
++                ALTER TABLE dbo.tbl_AuditLogArchive
++                    ADD ArchivedAt datetime NOT NULL DEFAULT (getdate());
++            END
++        `);
++
++        const transaction = new sql.Transaction();
++        await transaction.begin();
++        try {
++            const request = new sql.Request(transaction);
++            request.input('keep', sql.Int, keepMonths);
++            await request.query(`SET IDENTITY_INSERT dbo.tbl_AuditLogArchive ON`);
++            const movedRes = await request.query(`
++                DECLARE @cutoff datetime = DATEADD(MONTH, -@keep, GETDATE());
++                INSERT INTO dbo.tbl_AuditLogArchive
++                    (LogID, UserID, ActionType, TableName, RecordID,
++                     OldValues, NewValues, IPAddress, UserAgent, Timestamp, ArchivedAt)
++                SELECT LogID, UserID, ActionType, TableName, RecordID,
++                       OldValues, NewValues, IPAddress, UserAgent, Timestamp, GETDATE()
++                FROM dbo.tbl_AuditLog
++                WHERE Timestamp < @cutoff;
++                SELECT @@ROWCOUNT AS moved;
++            `);
++            const moved = movedRes.recordset[0]?.moved || 0;
++            await request.query(`
++                DECLARE @cutoff2 datetime = DATEADD(MONTH, -@keep, GETDATE());
++                DELETE FROM dbo.tbl_AuditLog WHERE Timestamp < @cutoff2;
++            `);
++            await request.query(`SET IDENTITY_INSERT dbo.tbl_AuditLogArchive OFF`);
++            await transaction.commit();
++
++            // تسجيل عملية الأرشفة نفسها في السجل الحي
++            try {
++                const logReq = new sql.Request();
++                logReq.input('nv', sql.NVarChar(sql.MAX),
++                    JSON.stringify({ _editor: editor, keepMonths, moved }));
++                await logReq.query(`
++                    INSERT INTO tbl_AuditLog (UserID, ActionType, TableName, RecordID, NewValues, Timestamp)
++                    VALUES (NULL, 'Archive', 'tbl_AuditLog', NULL, @nv,
++                            SYSDATETIMEOFFSET() AT TIME ZONE 'Egypt Standard Time')
++                `);
++            } catch (_) { /* التسجيل إضافي — لا يُفشل الأرشفة */ }
++
++            return res.status(200).json({ success: true, moved, keepMonths });
++        } catch (txErr) {
++            try { await transaction.rollback(); } catch (_) {}
++            throw txErr;
++        }
++    } catch (err) {
++        res.status(500).json({ error: err.message });
++    }
++};
++
++module.exports = { getAuditLogs, getAuditStats, archiveAuditLogs, logAction, getFormNames, getManagementsWithCount, sendNotificationByRole, getAllUsersForNotification };
+\ No newline at end of file
+--- a/routes/systemRoutes.js
++++ b/routes/systemRoutes.js
+@@ -3,6 +3,8 @@
+ const controller = require('../controllers/systemController');
+ 
+ router.get('/audit-logs', controller.getAuditLogs);
++router.get('/audit-stats', controller.getAuditStats); // إحصائيات السجل والأرشيف
++router.post('/audit-archive', controller.archiveAuditLogs); // أرشفة السجل (أدمن)
+ router.post('/audit-logs', controller.logAction); // لتسجيل حركة
+ router.get('/forms', controller.getFormNames); // أسماء الشاشات
+ 
