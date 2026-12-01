@@ -767,6 +767,68 @@ const transferChildBranch = async (req, res) => {
     }
 };
 
+// ═══════════════════════════════════════════════════════════════
+// 🔍 فحص التكرار لحظيًا أثناء الإضافة/التعديل (يُستدعى عند مغادرة الحقل)
+// يطابق بالرقم القومي أو الاسم العربي (مُطبّعًا) أو الاسم الإنجليزي
+// ═══════════════════════════════════════════════════════════════
+const checkDuplicateChild = async (req, res) => {
+    try {
+        const { nationalId, nameAr, nameEn, excludeId } = req.query;
+        const exId = parseInt(excludeId, 10) || 0;
+        const cleanNid = nationalId
+            ? String(nationalId).replace(/\.0+$/, '').replace(/\D/g, '')
+            : '';
+        const normAr = nameAr ? normalizeArabicName(nameAr) : '';
+        const normEn = nameEn
+            ? String(nameEn).replace(/\s+/g, ' ').trim().toLowerCase()
+            : '';
+        if (!cleanNid && !normAr && !normEn) {
+            return res.status(200).json({ success: true, matches: [] });
+        }
+        const result = await sql.query(`
+            SELECT c.ID_Child, c.FullNameArabic, c.FullNameEnglish, c.NationalID,
+                   c.Branch, b.branchName, c.Status
+            FROM tbl_Child c
+            LEFT JOIN tbl_Branch b ON c.Branch = b.IDbranch
+            ORDER BY c.ID_Child DESC
+        `);
+        const matches = [];
+        for (const r of result.recordset) {
+            if (r.ID_Child === exId) continue;
+            const reasons = [];
+            const rNid = r.NationalID != null
+                ? String(r.NationalID).replace(/\.0+$/, '').replace(/\D/g, '')
+                : '';
+            if (cleanNid && cleanNid !== '0' && rNid && cleanNid === rNid) {
+                reasons.push('nationalId');
+            }
+            if (normAr && normalizeArabicName(r.FullNameArabic) === normAr) {
+                reasons.push('nameAr');
+            }
+            if (normEn && r.FullNameEnglish &&
+                String(r.FullNameEnglish).replace(/\s+/g, ' ').trim().toLowerCase() === normEn) {
+                reasons.push('nameEn');
+            }
+            if (reasons.length) {
+                matches.push({
+                    id: r.ID_Child,
+                    fullNameArabic: r.FullNameArabic,
+                    fullNameEnglish: r.FullNameEnglish,
+                    branch: r.Branch,
+                    branchName: r.branchName,
+                    status: r.Status,
+                    reasons
+                });
+            }
+            if (matches.length >= 5) break;
+        }
+        res.status(200).json({ success: true, matches });
+    } catch (err) {
+        console.error('checkDuplicateChild error:', err);
+        res.status(500).json({ message: 'Error checking duplicate', error: err.message });
+    }
+};
+
 module.exports = {
     getAllChildren,
     getChildById,
@@ -775,6 +837,7 @@ module.exports = {
     deleteChild,
     getChildrenNeedingReview,
     getDuplicateChildren,
+    checkDuplicateChild,
     transferChildBranch,
     getTodayBirthdays,
     getUpcomingBirthdays,

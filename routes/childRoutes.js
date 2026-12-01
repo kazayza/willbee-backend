@@ -6,6 +6,7 @@ const childController = require('../controllers/childController');
 router.get('/', childController.getAllChildren);
 router.get('/needs-review', childController.getChildrenNeedingReview); // 🚨 أطفال محتاجين مراجعة
 router.get('/duplicates', childController.getDuplicateChildren);
+router.get('/check-duplicate', childController.checkDuplicateChild); // فحص التكرار أثناء الإضافة
 router.post('/:id/transfer', childController.transferChildBranch); // 👥 الأسماء المكررة
 router.get('/birthdays/today', childController.getTodayBirthdays);
 router.get('/birthdays/upcoming', childController.getUpcomingBirthdays);
