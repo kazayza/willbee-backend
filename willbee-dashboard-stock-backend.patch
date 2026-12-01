@@ -1,0 +1,55 @@
+--- a/controllers/dashboardController.js
++++ b/controllers/dashboardController.js
+@@ -53,15 +53,38 @@
+             WHERE Addtime >= DATEADD(MONTH, DATEDIFF(MONTH, 0, GETDATE()), 0)
+         `;
+ 
++        // 8️⃣ قيمة المخزون الحالية (الكمية × آخر تكلفة شراء — نفس تعريف شاشة المخزون)
++        const stockValueQuery = `
++            SELECT ISNULL(SUM(Qty * LastCost), 0) AS total,
++                   ISNULL(SUM(Qty), 0) AS qty
++            FROM tbl_StockBalance
++        `;
++
++        // 9️⃣ أصناف قاربت النفاد أو نفدت (مخزونها الكلي عند حد التنبيه أو أقل، وسُجلت لها حركة من قبل)
++        const stockAlertQuery = `
++            SELECT COUNT(*) AS count FROM (
++                SELECT v.VariantID
++                FROM tbl_ItemVariant v
++                JOIN tbl_Item i ON i.ItemID = v.ItemID AND i.IsActive = 1
++                LEFT JOIN tbl_StockBalance b ON b.VariantID = v.VariantID
++                WHERE v.IsActive = 1
++                GROUP BY v.VariantID, i.MinAlert
++                HAVING ISNULL(SUM(b.Qty), 0) <= ISNULL(i.MinAlert, 0)
++                   AND EXISTS (SELECT 1 FROM tbl_StockBalance b2 WHERE b2.VariantID = v.VariantID)
++            ) t
++        `;
++
+         // تنفيذ الاستعلامات (ممكن ندمجهم بس كده أوضح للكود)
+-        const [childRes, empRes, incRes, expRes, prevIncRes, prevExpRes, newChildRes] = await Promise.all([
++        const [childRes, empRes, incRes, expRes, prevIncRes, prevExpRes, newChildRes, stockRes, alertRes] = await Promise.all([
+             sql.query(childrenQuery),
+             sql.query(employeesQuery),
+             sql.query(incomeQuery),
+             sql.query(expenseQuery),
+             sql.query(prevIncomeQuery),
+             sql.query(prevExpenseQuery),
+-            sql.query(newChildrenQuery)
++            sql.query(newChildrenQuery),
++            sql.query(stockValueQuery),
++            sql.query(stockAlertQuery)
+         ]);
+ 
+         // تجميع النتائج في شكل JSON بسيط
+@@ -73,7 +96,10 @@
+             netProfit: (incRes.recordset[0].total || 0) - (expRes.recordset[0].total || 0), // صافي الربح
+             prevMonthlyIncome: prevIncRes.recordset[0].total || 0,
+             prevMonthlyExpense: prevExpRes.recordset[0].total || 0,
+-            newChildrenThisMonth: newChildRes.recordset[0].count || 0
++            newChildrenThisMonth: newChildRes.recordset[0].count || 0,
++            stockValue: stockRes.recordset[0].total || 0,
++            stockTotalQty: stockRes.recordset[0].qty || 0,
++            stockAlertCount: alertRes.recordset[0].count || 0
+         };
+ 
+         res.status(200).json(stats);
