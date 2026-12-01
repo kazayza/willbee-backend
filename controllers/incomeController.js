@@ -131,6 +131,36 @@ const addIncome = async (req, res) => {
             }
         }
 
+        // 🧾 بيع صنف (قد يكون بالأجل): سجل بيع بإجمالي الثمن — والمدفوع هو مبلغ هذا الإيراد
+        let saleId = null;
+        let saleTotal = null;
+        if (saleVariant) {
+            const unitPriceReq = req.body.unitPrice;
+            const effUnitPrice = unitPriceReq != null && !isNaN(unitPriceReq)
+                ? Number(unitPriceReq)
+                : (qty > 0 ? Number(amount) / qty : 0);
+            saleTotal = freeApplied ? 0 : Math.round(effUnitPrice * qty * 100) / 100;
+            if (!freeApplied && Number(amount) > saleTotal + 0.001) {
+                throw Object.assign(new Error('المبلغ المدفوع أكبر من إجمالي ثمن البيع'), { httpStatus: 400 });
+            }
+            const saleReq = new sql.Request(transaction);
+            saleReq.input('child', sql.Int, childId);
+            saleReq.input('variant', sql.Int, variantId);
+            saleReq.input('branch', sql.SmallInt, branchId);
+            saleReq.input('qty', sql.Int, qty);
+            saleReq.input('unitPrice', sql.Decimal(18, 2), effUnitPrice);
+            saleReq.input('total', sql.Decimal(18, 2), saleTotal);
+            saleReq.input('firstIncome', sql.Int, newIncomeID);
+            saleReq.input('isFree', sql.Bit, freeApplied ? 1 : 0);
+            saleReq.input('byName', sql.NVarChar, req.body.userAdd || req.body.user || null);
+            const saleRes = await saleReq.query(`
+                INSERT INTO tbl_ItemSale (ChildID, VariantID, BranchID, Qty, UnitPrice, TotalAmount, FirstIncomeID, IsFree, CreatedBy)
+                OUTPUT inserted.SaleID
+                VALUES (@child, @variant, @branch, @qty, @unitPrice, @total, @firstIncome, @isFree, @byName)
+            `);
+            saleId = saleRes.recordset[0].SaleID;
+        }
+
         // 2️⃣ تسجيل التفاصيل (وربطها بالطفل)
         const requestDetail = new sql.Request(transaction);
         requestDetail.input('incID', sql.Int, newIncomeID);
@@ -142,12 +172,13 @@ const addIncome = async (req, res) => {
         requestDetail.input('notes', sql.VarChar, notes);
         requestDetail.input('num', sql.SmallInt, saleVariant ? qty : null);
         requestDetail.input('variant', sql.Int, saleVariant ? variantId : null);
+        requestDetail.input('saleId', sql.Int, saleId);
 
         await requestDetail.query(`
             INSERT INTO tbl_incomeDetalis 
-            (IDincome, incomeAmount, incomeKind, incomBranchtxt, child_ID, ReceiptNumber, Notes, Num, ItemVariantID)
+            (IDincome, incomeAmount, incomeKind, incomBranchtxt, child_ID, ReceiptNumber, Notes, Num, ItemVariantID, SaleID)
             VALUES 
-            (@incID, @amount, @kind, @branch, @child, @receipt, @notes, @num, @variant)
+            (@incID, @amount, @kind, @branch, @child, @receipt, @notes, @num, @variant, @saleId)
         `);
 
         // 📦 خصم المخزون (يرفض ما فوق المتاح ويلغي العملية كلها)
@@ -159,7 +190,7 @@ const addIncome = async (req, res) => {
         }
 
         await transaction.commit();
-        res.status(201).json({ message: 'تم تحصيل المبلغ بنجاح ✅', id: newIncomeID, freeApplied });
+        res.status(201).json({ message: 'تم تحصيل المبلغ بنجاح ✅', id: newIncomeID, freeApplied, saleId, saleTotal, saleRemaining: saleTotal != null ? Math.round((saleTotal - Number(effectiveAmount)) * 100) / 100 : null });
 
     } catch (err) {
         await transaction.rollback();
@@ -470,7 +501,9 @@ const addGeneralIncome = async (req, res) => {
     let effectiveAmount = amount;
     let freeApplied = false;
 
-    if (!amount || isNaN(amount) || Number(amount) <= 0) {
+    // في بيع صنف بالأجل قد يكون «المدفوع الآن» صفرًا (دين كامل) — يُقبل مع متغير صنف فقط
+    if (amount === undefined || amount === null || isNaN(amount) || Number(amount) < 0 ||
+        (!(variantId && qty > 0) && Number(amount) <= 0)) {
         return res.status(400).json({ success: false, message: 'مبلغ غير صحيح' });
     }
 
@@ -508,6 +541,36 @@ const addGeneralIncome = async (req, res) => {
             }
         }
 
+        // 🧾 بيع صنف (قد يكون بالأجل): سجل بيع بإجمالي الثمن — والمدفوع هو مبلغ هذا الإيراد
+        let saleId = null;
+        let saleTotal = null;
+        if (saleVariant) {
+            const unitPriceReq = req.body.unitPrice;
+            const effUnitPrice = unitPriceReq != null && !isNaN(unitPriceReq)
+                ? Number(unitPriceReq)
+                : (qty > 0 ? Number(amount) / qty : 0);
+            saleTotal = freeApplied ? 0 : Math.round(effUnitPrice * qty * 100) / 100;
+            if (!freeApplied && Number(amount) > saleTotal + 0.001) {
+                throw Object.assign(new Error('المبلغ المدفوع أكبر من إجمالي ثمن البيع'), { httpStatus: 400 });
+            }
+            const saleReq = new sql.Request(transaction);
+            saleReq.input('child', sql.Int, childId);
+            saleReq.input('variant', sql.Int, variantId);
+            saleReq.input('branch', sql.SmallInt, branchId);
+            saleReq.input('qty', sql.Int, qty);
+            saleReq.input('unitPrice', sql.Decimal(18, 2), effUnitPrice);
+            saleReq.input('total', sql.Decimal(18, 2), saleTotal);
+            saleReq.input('firstIncome', sql.Int, newIncomeID);
+            saleReq.input('isFree', sql.Bit, freeApplied ? 1 : 0);
+            saleReq.input('byName', sql.NVarChar, req.body.userAdd || req.body.user || null);
+            const saleRes = await saleReq.query(`
+                INSERT INTO tbl_ItemSale (ChildID, VariantID, BranchID, Qty, UnitPrice, TotalAmount, FirstIncomeID, IsFree, CreatedBy)
+                OUTPUT inserted.SaleID
+                VALUES (@child, @variant, @branch, @qty, @unitPrice, @total, @firstIncome, @isFree, @byName)
+            `);
+            saleId = saleRes.recordset[0].SaleID;
+        }
+
         // 2️⃣ تسجيل التفاصيل في tbl_incomeDetalis
         const requestDetail = new sql.Request(transaction);
         requestDetail.input('incID', sql.Int, newIncomeID);
@@ -521,12 +584,13 @@ const addGeneralIncome = async (req, res) => {
         requestDetail.input('datePay', sql.Date, payDate);
         requestDetail.input('num', sql.SmallInt, saleVariant ? qty : null);
         requestDetail.input('variant', sql.Int, saleVariant ? variantId : null);
+        requestDetail.input('saleId', sql.Int, saleId);
 
         await requestDetail.query(`
             INSERT INTO tbl_incomeDetalis 
-            (IDincome, incomeAmount, incomeKind, incomBranchtxt, child_ID, incomeSessiontxt, ReceiptNumber, Notes, date_Pay, Num, ItemVariantID)
+            (IDincome, incomeAmount, incomeKind, incomBranchtxt, child_ID, incomeSessiontxt, ReceiptNumber, Notes, date_Pay, Num, ItemVariantID, SaleID)
             VALUES 
-            (@incID, @amount, @kind, @branch, @child, @session, @receipt, @notes, @datePay, @num, @variant)
+            (@incID, @amount, @kind, @branch, @child, @session, @receipt, @notes, @datePay, @num, @variant, @saleId)
         `);
 
         // 📦 خصم المخزون
@@ -562,15 +626,17 @@ await notifyAdminsAndAccountants(
         res.status(201).json({ 
             success: true,
             message: 'تم تحصيل المبلغ بنجاح ✅', 
-            id: newIncomeID 
+            id: newIncomeID,
+            freeApplied, saleId, saleTotal,
+            saleRemaining: saleTotal != null ? Math.round((saleTotal - Number(effectiveAmount)) * 100) / 100 : null
         });
 
     } catch (err) {
         await transaction.rollback();
         console.error(err);
-        res.status(500).json({ 
+        res.status(err.httpStatus || 500).json({ 
             success: false,
-            message: 'فشلت عملية التحصيل', 
+            message: err.httpStatus ? err.message : 'فشلت عملية التحصيل', 
             error: err.message 
         });
     }
@@ -734,6 +800,7 @@ const getIncomeById = async (req, res) => {
                 d.ID as DetailId,
                 d.Num,
                 d.ItemVariantID,
+                d.SaleID,
                 d.incomeAmount, 
                 d.ReceiptNumber,
                 d.Notes,
@@ -777,7 +844,8 @@ const updateIncome = async (req, res) => {
         useredit,
         editTime,
         variantId, // 📦 متغير الصنف (اختياري)
-        qty        // 📦 الكمية
+        qty,       // 📦 الكمية
+        unitPrice  // 🧾 سعر وحدة البيع (اختياري — لإعادة حساب إجمالي البيع الآجل)
     } = req.body;
     let effectiveAmount = amount;
     let freeApplied = false;
@@ -786,6 +854,32 @@ const updateIncome = async (req, res) => {
 
     try {
         await transaction.begin();
+
+        // 🧾 ربط البيع الآجل إن وُجد (دفعة أولى أو دفعة لاحقة)
+        let saleLink = null;
+        let saleOtherPaid = 0;
+        {
+            const slReq = new sql.Request(transaction);
+            slReq.input('id', sql.Int, parseInt(id));
+            const slRes = await slReq.query(`
+                SELECT d.SaleID, s.FirstIncomeID, s.TotalAmount, s.UnitPrice
+                FROM tbl_incomeDetalis d
+                LEFT JOIN tbl_ItemSale s ON s.SaleID = d.SaleID
+                WHERE d.IDincome = @id AND d.SaleID IS NOT NULL
+            `);
+            if (slRes.recordset.length > 0) {
+                saleLink = slRes.recordset[0];
+                const opReq = new sql.Request(transaction);
+                opReq.input('saleId', sql.Int, saleLink.SaleID);
+                opReq.input('id', sql.Int, parseInt(id));
+                const opRes = await opReq.query(`
+                    SELECT ISNULL(SUM(incomeAmount), 0) AS Paid FROM tbl_incomeDetalis
+                    WHERE SaleID = @saleId AND IDincome <> @id
+                `);
+                saleOtherPaid = Number(opRes.recordset[0].Paid);
+            }
+        }
+        const saleIsFirst = saleLink && saleLink.FirstIncomeID === parseInt(id);
 
         // 📦 وضع الحفاظ: تعديل لا يذكر المخزون (شاشة المراجعة) يبقي أثر البيع كما هو
         const hasStockFields = variantId !== undefined;
@@ -879,6 +973,42 @@ const updateIncome = async (req, res) => {
             });
         }
 
+        // 🧾 مزامنة سجل البيع الآجل مع التعديل
+        if (saleLink) {
+            if (!saleIsFirst) {
+                if (Number(effectiveAmount) + saleOtherPaid > Number(saleLink.TotalAmount) + 0.001) {
+                    throw Object.assign(new Error('إجمالي دفعات البيع يتجاوز ثمنه الكلي'), { httpStatus: 400 });
+                }
+            } else if (!saleVariant) {
+                if (saleOtherPaid > 0) {
+                    throw Object.assign(new Error('لهذا البيع دفعات لاحقة — احذفها أولًا قبل فك ارتباط البيع'), { httpStatus: 400 });
+                }
+                const delSaleReq = new sql.Request(transaction);
+                delSaleReq.input('saleId', sql.Int, saleLink.SaleID);
+                await delSaleReq.query('DELETE FROM tbl_ItemSale WHERE SaleID = @saleId');
+            } else {
+                const newTotal = freeApplied ? 0
+                    : (unitPrice != null && !isNaN(unitPrice)
+                        ? Math.round(Number(unitPrice) * effQty * 100) / 100
+                        : Number(saleLink.TotalAmount));
+                if (newTotal < saleOtherPaid + Number(effectiveAmount) - 0.001) {
+                    throw Object.assign(new Error('ثمن البيع الجديد أقل من المدفوع فعليًا'), { httpStatus: 400 });
+                }
+                const upSaleReq = new sql.Request(transaction);
+                upSaleReq.input('saleId', sql.Int, saleLink.SaleID);
+                upSaleReq.input('variant', sql.Int, effVariantId);
+                upSaleReq.input('qty', sql.Int, effQty);
+                upSaleReq.input('unitPrice', sql.Decimal(18, 2), unitPrice != null && !isNaN(unitPrice) ? Number(unitPrice) : saleLink.UnitPrice);
+                upSaleReq.input('total', sql.Decimal(18, 2), newTotal);
+                upSaleReq.input('isFree', sql.Bit, freeApplied ? 1 : 0);
+                await upSaleReq.query(`
+                    UPDATE tbl_ItemSale SET VariantID = @variant, Qty = @qty,
+                           UnitPrice = @unitPrice, TotalAmount = @total, IsFree = @isFree
+                    WHERE SaleID = @saleId
+                `);
+            }
+        }
+
         await transaction.commit();
          // 🔍 جلب اسم الطفل للإشعار
         let childName = 'طفل';
@@ -920,6 +1050,31 @@ const deleteIncome = async (req, res) => {
     try {
         await transaction.begin();
 
+        // 🧾 إن كان هذا الإيراد دفعة أولى لبيع آجل وله دفعات لاحقة يُرفض الحذف
+        let deleteSaleId = null;
+        {
+            const slReq = new sql.Request(transaction);
+            slReq.input('id', sql.Int, parseInt(id));
+            const slRes = await slReq.query(`
+                SELECT d.SaleID, s.FirstIncomeID FROM tbl_incomeDetalis d
+                LEFT JOIN tbl_ItemSale s ON s.SaleID = d.SaleID
+                WHERE d.IDincome = @id AND d.SaleID IS NOT NULL
+            `);
+            if (slRes.recordset.length > 0 && slRes.recordset[0].FirstIncomeID === parseInt(id)) {
+                const cntReq = new sql.Request(transaction);
+                cntReq.input('saleId', sql.Int, slRes.recordset[0].SaleID);
+                cntReq.input('id', sql.Int, parseInt(id));
+                const cntRes = await cntReq.query(`
+                    SELECT COUNT(*) AS Cnt FROM tbl_incomeDetalis
+                    WHERE SaleID = @saleId AND IDincome <> @id
+                `);
+                if (cntRes.recordset[0].Cnt > 0) {
+                    throw Object.assign(new Error('لهذا البيع دفعات لاحقة — احذفها أولًا ثم احذف البيع'), { httpStatus: 400 });
+                }
+                deleteSaleId = slRes.recordset[0].SaleID;
+            }
+        }
+
         // 📦 عكس أثر المخزون قبل الحذف (يعود الرصيد كما كان)
         await stock.reverseRef(transaction, { refType: 'income', refId: parseInt(id), byName: 'حذف إيراد' });
 
@@ -945,6 +1100,13 @@ const deleteIncome = async (req, res) => {
         const requestHead = new sql.Request(transaction);
         requestHead.input('id', sql.Int, id);
         const result = await requestHead.query('DELETE FROM tbl_income WHERE ID = @id');
+
+        // 🧾 حذف سجل البيع الآجل نفسه (دفعته الأولى حُذفت ولا دفعات أخرى)
+        if (deleteSaleId) {
+            const delSaleReq = new sql.Request(transaction);
+            delSaleReq.input('saleId', sql.Int, deleteSaleId);
+            await delSaleReq.query('DELETE FROM tbl_ItemSale WHERE SaleID = @saleId');
+        }
 
         await transaction.commit();
 
@@ -974,7 +1136,7 @@ const deleteIncome = async (req, res) => {
     } catch (err) {
         await transaction.rollback();
         console.error(err);
-        res.status(500).json({ success: false, message: 'فشل حذف الإيراد', error: err.message });
+        res.status(err.httpStatus || 500).json({ success: false, message: err.httpStatus ? err.message : 'فشل حذف الإيراد', error: err.message });
     }
 };
 

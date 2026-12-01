@@ -75,6 +75,8 @@ const FORMS = [
     { fname: 'frm_StockTransfers',    title: 'تحويلات المخزون',            category: 'المخازن' },
     { fname: 'frm_StockCount',        title: 'الجرد والتسوية',             category: 'المخازن' },
     { fname: 'frm_InventoryReports',  title: 'تقارير المخزون',             category: 'المخازن' },
+    { fname: 'frm_Suppliers',         title: 'الموردون والمشتريات',       category: 'المخازن' },
+    { fname: 'frm_ItemSales',         title: 'مستحقات الأصناف',          category: 'المخازن' },
     { fname: 'frm_salesPolo',         title: 'مبيعات التيشيرتات',          category: 'الإعدادات' },
 ];
 

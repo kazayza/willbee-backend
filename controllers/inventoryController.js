@@ -497,3 +497,390 @@ exports.refMovements = async (req, res) => {
         res.status(500).json({ message: 'خطأ في جلب حركات المستند', error: err.message });
     }
 };
+
+// ═══════════════════════════════════════════════════════════════
+// 🧾 المرحلة 3: الموردون وفواتير الشراء والمديونيات + بيع الأصناف
+//    بالأجل. فاتورة الشراء دين على المورد، والدفعة مصروف حقيقي
+//    مرتبط بالمورد (والفاتورة اختياريًا) فيظهر في المصروفات
+//    والخزينة ويُخصم من الدين في الوقت نفسه.
+// ═══════════════════════════════════════════════════════════════
+
+const round2 = (n) => Math.round(Number(n) * 100) / 100;
+
+// ───────────────────────────────────────────────
+// 👥 الموردون
+// ───────────────────────────────────────────────
+exports.listSuppliers = async (req, res) => {
+    try {
+        const result = await sql.query(`
+            SELECT s.SupplierID, s.SupplierName, s.Phone, s.Notes, s.IsActive,
+                   ISNULL(p.TotalPurchases, 0) AS TotalPurchases,
+                   ISNULL(pay.TotalPaid, 0) AS TotalPaid
+            FROM tbl_Supplier s
+            LEFT JOIN (SELECT SupplierID, SUM(TotalAmount) AS TotalPurchases
+                       FROM tbl_Purchase GROUP BY SupplierID) p ON p.SupplierID = s.SupplierID
+            LEFT JOIN (SELECT SupplierID, SUM(expenseAmount) AS TotalPaid
+                       FROM tbl_ExpensesDetalis WHERE SupplierID IS NOT NULL
+                       GROUP BY SupplierID) pay ON pay.SupplierID = s.SupplierID
+            ORDER BY s.IsActive DESC, s.SupplierName
+        `);
+        res.json(result.recordset.map(r => ({
+            ...r, Remaining: round2(Number(r.TotalPurchases) - Number(r.TotalPaid)),
+        })));
+    } catch (err) {
+        res.status(500).json({ message: 'خطأ في جلب الموردين', error: err.message });
+    }
+};
+
+exports.createSupplier = async (req, res) => {
+    try {
+        const { name, phone, notes } = req.body;
+        if (!name || !String(name).trim()) return res.status(400).json({ message: 'اسم المورد مطلوب' });
+        const r = new sql.Request();
+        r.input('name', sql.NVarChar, String(name).trim());
+        r.input('phone', sql.VarChar, phone || null);
+        r.input('notes', sql.NVarChar, notes || null);
+        const result = await r.query(`
+            INSERT INTO tbl_Supplier (SupplierName, Phone, Notes)
+            OUTPUT inserted.SupplierID
+            VALUES (@name, @phone, @notes)
+        `);
+        const supplierId = result.recordset[0].SupplierID;
+        await auditLog('إضافة', 'tbl_Supplier', supplierId, null, { name });
+        res.status(201).json({ success: true, supplierId });
+    } catch (err) {
+        res.status(500).json({ message: 'خطأ في إضافة المورد', error: err.message });
+    }
+};
+
+exports.updateSupplier = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { name, phone, notes, isActive } = req.body;
+        if (!name || !String(name).trim()) return res.status(400).json({ message: 'اسم المورد مطلوب' });
+        const r = new sql.Request();
+        r.input('id', sql.Int, parseInt(id));
+        r.input('name', sql.NVarChar, String(name).trim());
+        r.input('phone', sql.VarChar, phone || null);
+        r.input('notes', sql.NVarChar, notes || null);
+        r.input('active', sql.Bit, isActive === false ? 0 : 1);
+        await r.query(`
+            UPDATE tbl_Supplier SET SupplierName = @name, Phone = @phone,
+                   Notes = @notes, IsActive = @active
+            WHERE SupplierID = @id
+        `);
+        await auditLog('تعديل', 'tbl_Supplier', parseInt(id), null, { name });
+        res.json({ success: true, message: 'تم تحديث المورد ✅' });
+    } catch (err) {
+        res.status(500).json({ message: 'خطأ في تعديل المورد', error: err.message });
+    }
+};
+
+// ───────────────────────────────────────────────
+// 🧾 فواتير الشراء
+// ───────────────────────────────────────────────
+exports.createPurchase = async (req, res) => {
+    const { supplierId, branchId, date, notes, lines, byName } = req.body;
+    if (!supplierId) return res.status(400).json({ message: 'اختر المورد' });
+    if (!branchId) return res.status(400).json({ message: 'اختر فرع المخزون' });
+    if (!Array.isArray(lines) || lines.length === 0) {
+        return res.status(400).json({ message: 'أضف سطرًا واحدًا على الأقل' });
+    }
+    for (const l of lines) {
+        if (!l.variantId || !(Number(l.qty) > 0)) {
+            return res.status(400).json({ message: 'كل سطر يحتاج صنفًا وكمية صحيحة' });
+        }
+        if (Number(l.unitCost) < 0) {
+            return res.status(400).json({ message: 'تكلفة الوحدة غير صحيحة' });
+        }
+    }
+    const total = round2(lines.reduce((s, l) => s + Number(l.qty) * Number(l.unitCost), 0));
+    const transaction = new sql.Transaction();
+    try {
+        await transaction.begin();
+        const supReq = new sql.Request(transaction);
+        supReq.input('id', sql.Int, supplierId);
+        const sup = await supReq.query('SELECT SupplierName FROM tbl_Supplier WHERE SupplierID = @id');
+        if (sup.recordset.length === 0) throw Object.assign(new Error('المورد غير موجود'), { httpStatus: 404 });
+        const supName = sup.recordset[0].SupplierName;
+
+        const headReq = new sql.Request(transaction);
+        headReq.input('supplierId', sql.Int, supplierId);
+        headReq.input('branchId', sql.Int, branchId);
+        headReq.input('date', sql.Date, date || null);
+        headReq.input('total', sql.Decimal(18, 2), total);
+        headReq.input('notes', sql.NVarChar, notes || null);
+        headReq.input('byName', sql.NVarChar, byName || null);
+        const head = await headReq.query(`
+            INSERT INTO tbl_Purchase (SupplierID, BranchID, PurchaseDate, TotalAmount, Notes, CreatedBy)
+            OUTPUT inserted.PurchaseID
+            VALUES (@supplierId, @branchId, ISNULL(@date, CAST(GETDATE() AS DATE)), @total, @notes, @byName)
+        `);
+        const purchaseId = head.recordset[0].PurchaseID;
+        for (const l of lines) {
+            await stock.applyMovement(transaction, {
+                variantId: Number(l.variantId), branchId: Number(branchId), type: 'purchase',
+                qtyChange: Number(l.qty), unitCost: Number(l.unitCost),
+                refType: 'purchase_doc', refId: purchaseId, byName,
+                notes: `فاتورة شراء ${purchaseId} — ${supName}`,
+            });
+        }
+        await transaction.commit();
+        await auditLog('إضافة', 'tbl_Purchase', purchaseId, null, { supplierId, total });
+        res.status(201).json({ success: true, purchaseId, totalAmount: total });
+    } catch (err) {
+        await transaction.rollback();
+        res.status(err.httpStatus || 500).json({ message: err.httpStatus ? err.message : 'خطأ في حفظ فاتورة الشراء', error: err.message });
+    }
+};
+
+exports.listPurchases = async (req, res) => {
+    try {
+        const { supplierId } = req.query;
+        const r = new sql.Request();
+        let where = '';
+        if (supplierId) { r.input('supplierId', sql.Int, supplierId); where = 'WHERE p.SupplierID = @supplierId'; }
+        const heads = await r.query(`
+            SELECT p.PurchaseID, p.SupplierID, s.SupplierName, p.BranchID, p.PurchaseDate,
+                   p.TotalAmount, p.Notes, p.CreatedBy, p.CreatedAt,
+                   ISNULL(pay.Paid, 0) AS PaidAmount
+            FROM tbl_Purchase p
+            JOIN tbl_Supplier s ON s.SupplierID = p.SupplierID
+            LEFT JOIN (SELECT PurchaseID, SUM(expenseAmount) AS Paid
+                       FROM tbl_ExpensesDetalis WHERE PurchaseID IS NOT NULL
+                       GROUP BY PurchaseID) pay ON pay.PurchaseID = p.PurchaseID
+            ${where}
+            ORDER BY p.PurchaseDate DESC, p.PurchaseID DESC
+        `);
+        const lines = await sql.query(`
+            SELECT m.RefID AS PurchaseID, m.VariantID, v.VariantLabel, i.ItemName,
+                   SUM(m.QtyChange) AS Qty, MAX(m.UnitCost) AS UnitCost
+            FROM tbl_StockMovement m
+            JOIN tbl_ItemVariant v ON v.VariantID = m.VariantID
+            JOIN tbl_Item i ON i.ItemID = v.ItemID
+            WHERE m.RefType = 'purchase_doc' AND m.MovementType = 'purchase'
+            GROUP BY m.RefID, m.VariantID, v.VariantLabel, i.ItemName
+        `);
+        const byPurchase = {};
+        for (const l of lines.recordset) {
+            (byPurchase[l.PurchaseID] = byPurchase[l.PurchaseID] || []).push(l);
+        }
+        res.json(heads.recordset.map(h => ({
+            ...h,
+            Remaining: round2(Number(h.TotalAmount) - Number(h.PaidAmount)),
+            lines: byPurchase[h.PurchaseID] || [],
+        })));
+    } catch (err) {
+        res.status(500).json({ message: 'خطأ في جلب فواتير الشراء', error: err.message });
+    }
+};
+
+// ───────────────────────────────────────────────
+// 💵 دفعة لمورد — تنشئ مصروفًا حقيقيًا مرتبطًا بالمورد
+// ───────────────────────────────────────────────
+exports.paySupplier = async (req, res) => {
+    const { amount, purchaseId, date, branchId, byName } = req.body;
+    const supplierId = parseInt(req.params.id);
+    if (!(Number(amount) > 0)) return res.status(400).json({ message: 'أدخل مبلغ الدفعة' });
+    if (!branchId) return res.status(400).json({ message: 'اختر فرع الدفع' });
+    const transaction = new sql.Transaction();
+    try {
+        await transaction.begin();
+        const supReq = new sql.Request(transaction);
+        supReq.input('id', sql.Int, supplierId);
+        const sup = await supReq.query('SELECT SupplierName FROM tbl_Supplier WHERE SupplierID = @id');
+        if (sup.recordset.length === 0) throw Object.assign(new Error('المورد غير موجود'), { httpStatus: 404 });
+        const supName = sup.recordset[0].SupplierName;
+
+        let kindRes = await new sql.Request(transaction).query(
+            `SELECT TOP 1 ID FROM tbl_expenseKind WHERE expenseKind LIKE N'%مشتريات%' AND ID <> 8 ORDER BY ID`);
+        if (kindRes.recordset.length === 0) {
+            kindRes = await new sql.Request(transaction).query(
+                'SELECT TOP 1 ID FROM tbl_expenseKind WHERE ID <> 8 ORDER BY ID');
+        }
+        const kindId = kindRes.recordset[0].ID;
+
+        const headReq = new sql.Request(transaction);
+        headReq.input('date', sql.DateTime, date ? new Date(date) : new Date());
+        headReq.input('user', sql.NVarChar, byName || 'AppUser');
+        const head = await headReq.query(`
+            INSERT INTO tbl_expenses (expenseDate, Kind, userAdd, Addtime)
+            OUTPUT inserted.ID
+            VALUES (@date, N'اخرى', @user, GETDATE())
+        `);
+        const expenseId = head.recordset[0].ID;
+
+        const detReq = new sql.Request(transaction);
+        detReq.input('expId', sql.Int, expenseId);
+        detReq.input('amount', sql.Decimal(18, 2), Number(amount));
+        detReq.input('byan', sql.NVarChar, purchaseId ? `دفعة لمورد ${supName} — فاتورة ${purchaseId}` : `دفعة لمورد ${supName}`);
+        detReq.input('kindId', sql.Int, kindId);
+        detReq.input('branchId', sql.Int, branchId);
+        detReq.input('supplierId', sql.Int, supplierId);
+        detReq.input('purchaseId', sql.Int, purchaseId ? Number(purchaseId) : null);
+        await detReq.query(`
+            INSERT INTO tbl_ExpensesDetalis
+            (IDExpense, expenseAmount, Byan, expenseKind, expenseBranchtxt, SupplierID, PurchaseID)
+            VALUES (@expId, @amount, @byan, @kindId, @branchId, @supplierId, @purchaseId)
+        `);
+        await transaction.commit();
+        await auditLog('دفعة', 'tbl_Supplier', supplierId, null, { amount, purchaseId: purchaseId || null, expenseId });
+        res.status(201).json({ success: true, expenseId });
+    } catch (err) {
+        await transaction.rollback();
+        res.status(err.httpStatus || 500).json({ message: err.httpStatus ? err.message : 'خطأ في تسجيل الدفعة', error: err.message });
+    }
+};
+
+// ───────────────────────────────────────────────
+// 📒 كشف حساب مورد: فواتير (+) ودفعات (−) مع رصيد جارٍ
+// ───────────────────────────────────────────────
+exports.supplierStatement = async (req, res) => {
+    try {
+        const supplierId = parseInt(req.params.id);
+        const supReq = new sql.Request();
+        supReq.input('id', sql.Int, supplierId);
+        const sup = await supReq.query(
+            'SELECT SupplierID, SupplierName, Phone, Notes, IsActive FROM tbl_Supplier WHERE SupplierID = @id');
+        if (sup.recordset.length === 0) return res.status(404).json({ message: 'المورد غير موجود' });
+        const purReq = new sql.Request();
+        purReq.input('id', sql.Int, supplierId);
+        const purchases = await purReq.query(`
+            SELECT PurchaseID AS RefID, PurchaseDate AS RowDate, TotalAmount AS Amount, Notes
+            FROM tbl_Purchase WHERE SupplierID = @id
+        `);
+        const payReq = new sql.Request();
+        payReq.input('id', sql.Int, supplierId);
+        const payments = await payReq.query(`
+            SELECT d.IDExpense AS RefID, e.expenseDate AS RowDate, d.expenseAmount AS Amount,
+                   d.Byan AS Notes, d.PurchaseID
+            FROM tbl_ExpensesDetalis d
+            JOIN tbl_expenses e ON e.ID = d.IDExpense
+            WHERE d.SupplierID = @id
+        `);
+        const rows = [
+            ...purchases.recordset.map(r => ({ ...r, Type: 'purchase', Signed: Number(r.Amount) })),
+            ...payments.recordset.map(r => ({ ...r, Type: 'payment', Signed: -Number(r.Amount) })),
+        ].sort((a, b) => {
+            const da = new Date(a.RowDate).getTime(), db = new Date(b.RowDate).getTime();
+            if (da !== db) return da - db;
+            if (a.Type !== b.Type) return a.Type === 'purchase' ? -1 : 1;
+            return a.RefID - b.RefID;
+        });
+        let balance = 0;
+        for (const r of rows) { balance = round2(balance + r.Signed); r.Balance = balance; }
+        const totalPurchases = round2(purchases.recordset.reduce((s, r) => s + Number(r.Amount), 0));
+        const totalPaid = round2(payments.recordset.reduce((s, r) => s + Number(r.Amount), 0));
+        res.json({
+            success: true,
+            supplier: sup.recordset[0],
+            rows,
+            totals: { totalPurchases, totalPaid, remaining: round2(totalPurchases - totalPaid) },
+        });
+    } catch (err) {
+        res.status(500).json({ message: 'خطأ في جلب كشف الحساب', error: err.message });
+    }
+};
+
+// ═══════════════════════════════════════════════════════════════
+// 🧒 المرحلة 3: بيع الأصناف بالأجل — مستحقات الأطفال وسدادها
+// ═══════════════════════════════════════════════════════════════
+exports.listItemSales = async (req, res) => {
+    try {
+        const { childId, openOnly } = req.query;
+        const r = new sql.Request();
+        let where = 'WHERE 1 = 1';
+        if (childId) { r.input('childId', sql.Int, childId); where += ' AND s.ChildID = @childId'; }
+        const result = await r.query(`
+            SELECT s.SaleID, s.ChildID, c.FullNameArabic AS ChildName,
+                   s.VariantID, v.VariantLabel, i.ItemID, i.ItemName,
+                   s.BranchID, s.Qty, s.UnitPrice, s.TotalAmount,
+                   s.IsFree, s.CreatedBy, s.CreatedAt,
+                   ISNULL(pay.Paid, 0) AS PaidAmount
+            FROM tbl_ItemSale s
+            JOIN tbl_Child c ON c.ID_Child = s.ChildID
+            JOIN tbl_ItemVariant v ON v.VariantID = s.VariantID
+            JOIN tbl_Item i ON i.ItemID = v.ItemID
+            LEFT JOIN (SELECT SaleID, SUM(incomeAmount) AS Paid
+                       FROM tbl_incomeDetalis WHERE SaleID IS NOT NULL
+                       GROUP BY SaleID) pay ON pay.SaleID = s.SaleID
+            ${where}
+            ORDER BY s.SaleID DESC
+        `);
+        let sales = result.recordset.map(x => ({
+            ...x, Remaining: round2(Number(x.TotalAmount) - Number(x.PaidAmount)),
+        }));
+        if (openOnly === '1' || openOnly === 'true') sales = sales.filter(x => x.Remaining > 0);
+        res.json(sales);
+    } catch (err) {
+        res.status(500).json({ message: 'خطأ في جلب مبيعات الأصناف', error: err.message });
+    }
+};
+
+// سداد باقي بيع صنف: إيراد مرتبط بالبيع دون أي حركة مخزون
+exports.payItemSale = async (req, res) => {
+    const saleId = parseInt(req.params.id);
+    const { amount, userAdd, payDate, receiptNo, notes } = req.body;
+    if (!(Number(amount) > 0)) return res.status(400).json({ message: 'أدخل مبلغ السداد' });
+    const transaction = new sql.Transaction();
+    try {
+        await transaction.begin();
+        const saleReq = new sql.Request(transaction);
+        saleReq.input('id', sql.Int, saleId);
+        const saleRes = await saleReq.query(`
+            SELECT s.*, i.IncomeKindID, i.ItemName
+            FROM tbl_ItemSale s
+            JOIN tbl_ItemVariant v ON v.VariantID = s.VariantID
+            JOIN tbl_Item i ON i.ItemID = v.ItemID
+            WHERE s.SaleID = @id
+        `);
+        if (saleRes.recordset.length === 0) throw Object.assign(new Error('عملية البيع غير موجودة'), { httpStatus: 404 });
+        const sale = saleRes.recordset[0];
+        if (!sale.IncomeKindID) throw Object.assign(new Error('صنف هذا البيع غير مرتبط بنوع إيراد'), { httpStatus: 400 });
+
+        const paidReq = new sql.Request(transaction);
+        paidReq.input('saleId', sql.Int, saleId);
+        const paidRes = await paidReq.query(
+            'SELECT ISNULL(SUM(incomeAmount), 0) AS Paid FROM tbl_incomeDetalis WHERE SaleID = @saleId');
+        const remaining = round2(Number(sale.TotalAmount) - Number(paidRes.recordset[0].Paid));
+        if (Number(amount) > remaining + 0.001) {
+            throw Object.assign(new Error(`المبلغ أكبر من الباقي المستحق (${remaining})`), { httpStatus: 400 });
+        }
+
+        const headReq = new sql.Request(transaction);
+        headReq.input('incomeDate', sql.Date, payDate || null);
+        headReq.input('userAdd', sql.VarChar, userAdd || 'AppUser');
+        headReq.input('byan', sql.VarChar, notes || `سداد باقي ${sale.ItemName}`);
+        const head = await headReq.query(`
+            INSERT INTO tbl_income (incomeDate, incomeByan, userAdd, Addtime, IncomeDone)
+            OUTPUT inserted.ID
+            VALUES (ISNULL(@incomeDate, CAST(GETDATE() AS DATE)), @byan, @userAdd, GETDATE(), 0)
+        `);
+        const incomeId = head.recordset[0].ID;
+
+        const detReq = new sql.Request(transaction);
+        detReq.input('incID', sql.Int, incomeId);
+        detReq.input('amount', sql.Decimal(10, 2), Number(amount));
+        detReq.input('kind', sql.SmallInt, sale.IncomeKindID);
+        detReq.input('branch', sql.SmallInt, sale.BranchID);
+        detReq.input('child', sql.Int, sale.ChildID);
+        detReq.input('receipt', sql.VarChar, receiptNo || null);
+        detReq.input('notes', sql.VarChar, notes || `سداد باقي ${sale.ItemName}`);
+        detReq.input('datePay', sql.Date, payDate || null);
+        detReq.input('saleId', sql.Int, saleId);
+        await detReq.query(`
+            INSERT INTO tbl_incomeDetalis
+            (IDincome, incomeAmount, incomeKind, incomBranchtxt, child_ID, incomeSessiontxt, ReceiptNumber, Notes, date_Pay, SaleID)
+            VALUES (@incID, @amount, @kind, @branch, @child, NULL, @receipt, @notes, @datePay, @saleId)
+        `);
+        await transaction.commit();
+        await auditLog('سداد', 'tbl_ItemSale', saleId, null, { amount, incomeId });
+        res.status(201).json({
+            success: true, incomeId,
+            remaining: round2(remaining - Number(amount)),
+        });
+    } catch (err) {
+        await transaction.rollback();
+        res.status(err.httpStatus || 500).json({ message: err.httpStatus ? err.message : 'خطأ في تسجيل السداد', error: err.message });
+    }
+};

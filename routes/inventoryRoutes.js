@@ -24,4 +24,15 @@ router.post('/transfers/:id/receive', inventoryController.receiveTransfer);
 router.post('/adjust', inventoryController.adjustStock);
 router.get('/reports/item-sales', inventoryController.itemSalesReport);
 
+// 🧾 المرحلة 3: الموردون والمشتريات ومستحقات الأصناف
+router.get('/suppliers', inventoryController.listSuppliers);
+router.post('/suppliers', inventoryController.createSupplier);
+router.put('/suppliers/:id', inventoryController.updateSupplier);
+router.get('/suppliers/:id/statement', inventoryController.supplierStatement);
+router.post('/suppliers/:id/payments', inventoryController.paySupplier);
+router.get('/purchases', inventoryController.listPurchases);
+router.post('/purchases', inventoryController.createPurchase);
+router.get('/item-sales', inventoryController.listItemSales);
+router.post('/item-sales/:id/payments', inventoryController.payItemSale);
+
 module.exports = router;
