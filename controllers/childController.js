@@ -596,6 +596,65 @@ const sendBirthdayReminders = async (req, res) => {
     }
 };
 
+// ═══════════════════════════════════════════════════════════════
+// 👥 الأطفال المكررون: تجميع بالرقم القومي أو بنص الاسم المُطبَّع
+// (تجاهل الهمزات والتشكيل والتاء المربوطة والألف المقصورة)
+// ═══════════════════════════════════════════════════════════════
+const normalizeArabicName = (s) => (s || '')
+    .replace(/[ً-ٰٟـ]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ؤ/g, 'و')
+    .replace(/ئ/g, 'ي')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+
+const getDuplicateChildren = async (req, res) => {
+    try {
+        const result = await sql.query(`
+            SELECT c.ID_Child, c.FullNameArabic, c.NationalID,
+                   c.Branch, b.branchName, c.userAdd, c.Addtime, c.Status
+            FROM tbl_Child c
+            LEFT JOIN tbl_Branch b ON c.Branch = b.IDbranch
+            ORDER BY c.FullNameArabic, c.ID_Child
+        `);
+        const rows = result.recordset;
+        const byId = new Map();
+        const byName = new Map();
+        const push = (map, key, row) => {
+            if (!map.has(key)) map.set(key, []);
+            map.get(key).push(row);
+        };
+        for (const r of rows) {
+            const nid = r.NationalID != null
+                ? String(r.NationalID).replace(/\.0+$/, '').replace(/\D/g, '')
+                : '';
+            if (nid && nid !== '0') push(byId, nid, r);
+            const nn = normalizeArabicName(r.FullNameArabic);
+            if (nn) push(byName, nn, r);
+        }
+        const groups = [];
+        for (const [key, children] of byId) {
+            if (children.length > 1) groups.push({ type: 'nationalId', key, children });
+        }
+        for (const [, children] of byName) {
+            if (children.length > 1) {
+                groups.push({ type: 'name', key: children[0].FullNameArabic, children });
+            }
+        }
+        groups.sort((a, b) =>
+            a.type !== b.type
+                ? (a.type === 'nationalId' ? -1 : 1)
+                : b.children.length - a.children.length);
+        res.status(200).json({ success: true, totalGroups: groups.length, groups });
+    } catch (err) {
+        console.error('getDuplicateChildren error:', err);
+        res.status(500).json({ message: 'Error fetching duplicate children', error: err.message });
+    }
+};
+
 module.exports = {
     getAllChildren,
     getChildById,
@@ -603,6 +662,7 @@ module.exports = {
     updateChild,
     deleteChild,
     getChildrenNeedingReview,
+    getDuplicateChildren,
     getTodayBirthdays,
     getUpcomingBirthdays,
     sendBirthdayReminders
