@@ -35,6 +35,9 @@ app.use(async (req, res, next) => {
     }
 });
 
+// 🔐 وسيط المصادقة (إصدار التوكن والتحقق منه — الإلزام من AUTH_MODE)
+app.use(require('./utils/auth').authGuard);
+
 // تعريف المسارات (Routes)
 app.use('/api/children', require('./routes/childRoutes'));
 app.use('/api/users', require('./routes/userRoutes'));

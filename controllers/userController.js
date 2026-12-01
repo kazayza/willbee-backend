@@ -1,4 +1,7 @@
 const { sql } = require('../config/db');
+const { isHashed, hashPassword, verifyPassword, signToken } = require('../utils/auth');
+
+const MIN_PASSWORD_LENGTH = 8;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 🔑 دالة تسجيل الدخول
@@ -9,17 +12,29 @@ const loginUser = async (req, res) => {
     try {
         const request = new sql.Request();
         request.input('user', sql.VarChar, UserName);
-        request.input('pass', sql.VarChar, Password);
 
-        // 1️⃣ التحقق من بيانات المستخدم + EmpID + نشط
+        // 1️⃣ جلب المستخدم بالاسم فقط — التحقق من كلمة المرور يتم بالتشفير
         const userResult = await request.query(`
-            SELECT UserId, FullName, Role, permision, EmpID, IsActive
+            SELECT UserId, FullName, Role, permision, EmpID, IsActive, Password
             FROM tbl_users 
-            WHERE UserName = @user AND Password = @pass
+            WHERE UserName = @user
         `);
 
-        if (userResult.recordset.length > 0) {
-            const user = userResult.recordset[0];
+        const found = userResult.recordset[0];
+        const passwordOk = found ? await verifyPassword(Password, found.Password) : false;
+
+        if (found && passwordOk) {
+            const user = found;
+
+            // 🔄 ترحيل تلقائي: كلمة نصية قديمة تُحفظ مشفّرة بعد أول دخول ناجح
+            if (!isHashed(found.Password)) {
+                try {
+                    const mig = new sql.Request();
+                    mig.input('uid', sql.Int, user.UserId);
+                    mig.input('hash', sql.VarChar, await hashPassword(Password));
+                    await mig.query(`UPDATE tbl_users SET Password = @hash WHERE UserId = @uid`);
+                } catch (e) { console.error('password migration failed:', e.message); }
+            }
 
             // ⛔ منع دخول المستخدم الموقوف (غير النشط)
             if (user.IsActive === false || user.IsActive === 0) {
@@ -36,9 +51,11 @@ const loginUser = async (req, res) => {
                 WHERE userCode = @uid
             `);
 
+            const { Password: _omit, ...safeUser } = user;
             res.status(200).json({
                 message: 'تم تسجيل الدخول بنجاح ',
-                user: user,
+                user: safeUser,
+                token: signToken(user),
                 permissions: permissionsResult.recordset
             });
 
@@ -86,29 +103,35 @@ const changePassword = async (req, res) => {
             message: 'جميع الحقول مطلوبة' 
         });
     }
+    if (newPassword.length < MIN_PASSWORD_LENGTH) {
+        return res.status(400).json({
+            success: false,
+            message: 'كلمة المرور الجديدة قصيرة — ثمانية أحرف على الأقل'
+        });
+    }
 
     try {
         const request = new sql.Request();
         request.input('uid', sql.Int, userId);
-        request.input('currentPass', sql.VarChar, currentPassword);
 
-        // 1️⃣ التحقق من كلمة المرور الحالية
+        // 1️⃣ التحقق من كلمة المرور الحالية (مشفرة أو نصية قديمة)
         const checkResult = await request.query(`
-            SELECT UserId FROM tbl_users 
-            WHERE UserId = @uid AND Password = @currentPass
+            SELECT UserId, Password FROM tbl_users 
+            WHERE UserId = @uid
         `);
 
-        if (checkResult.recordset.length === 0) {
+        const row = checkResult.recordset[0];
+        if (!row || !(await verifyPassword(currentPassword, row.Password))) {
             return res.status(400).json({ 
                 success: false, 
                 message: 'كلمة المرور الحالية غير صحيحة' 
             });
         }
 
-        // 2️⃣ تحديث كلمة المرور الجديدة
+        // 2️⃣ تحديث كلمة المرور الجديدة مشفّرة
         const updateRequest = new sql.Request();
         updateRequest.input('uid', sql.Int, userId);
-        updateRequest.input('newPass', sql.VarChar, newPassword);
+        updateRequest.input('newPass', sql.VarChar, await hashPassword(newPassword));
 
         await updateRequest.query(`
             UPDATE tbl_users 
@@ -422,6 +445,9 @@ const createUser = async (req, res) => {
     if (!UserName || !Password) {
         return res.status(400).json({ success: false, message: 'اسم المستخدم وكلمة المرور مطلوبين' });
     }
+    if (Password.length < MIN_PASSWORD_LENGTH) {
+        return res.status(400).json({ success: false, message: 'كلمة المرور قصيرة — ثمانية أحرف على الأقل' });
+    }
 
     try {
         const request = new sql.Request();
@@ -436,7 +462,7 @@ const createUser = async (req, res) => {
         // 2️⃣ إنشاء المستخدم
         const insertRequest = new sql.Request();
         insertRequest.input('username', sql.VarChar, UserName);
-        insertRequest.input('pass', sql.VarChar, Password);
+        insertRequest.input('pass', sql.VarChar, await hashPassword(Password));
         insertRequest.input('fullname', sql.VarChar, FullName || null);
         insertRequest.input('mail', sql.VarChar, Mail || null);
         insertRequest.input('role', sql.VarChar, Role || null);
@@ -514,9 +540,12 @@ const updateUser = async (req, res) => {
 
         // 3️⃣ تحديث كلمة المرور (لو اتبعتت)
         if (Password && Password.trim() !== '') {
+            if (Password.length < MIN_PASSWORD_LENGTH) {
+                return res.status(400).json({ success: false, message: 'كلمة المرور قصيرة — ثمانية أحرف على الأقل' });
+            }
             const passRequest = new sql.Request();
             passRequest.input('uid', sql.Int, id);
-            passRequest.input('pass', sql.VarChar, Password);
+            passRequest.input('pass', sql.VarChar, await hashPassword(Password));
             await passRequest.query(`UPDATE tbl_users SET Password = @pass WHERE UserId = @uid`);
         }
 
@@ -643,11 +672,14 @@ const resetPassword = async (req, res) => {
     if (!newPassword || newPassword.trim() === '') {
         return res.status(400).json({ success: false, message: 'كلمة المرور الجديدة مطلوبة' });
     }
+    if (newPassword.length < MIN_PASSWORD_LENGTH) {
+        return res.status(400).json({ success: false, message: 'كلمة المرور قصيرة — ثمانية أحرف على الأقل' });
+    }
 
     try {
         const request = new sql.Request();
         request.input('uid', sql.Int, id);
-        request.input('pass', sql.VarChar, newPassword);
+        request.input('pass', sql.VarChar, await hashPassword(newPassword));
 
         const result = await request.query(`
             UPDATE tbl_users SET Password = @pass WHERE UserId = @uid
@@ -664,11 +696,35 @@ const resetPassword = async (req, res) => {
     }
 };
 
+// 🗑️ حذف حسابي: تعطيل ذاتي للحساب بناءً على توكن صاحبه فقط
+const deleteMyAccount = async (req, res) => {
+    const uid = req.user?.uid;
+    if (!uid) {
+        return res.status(401).json({ success: false, message: 'يلزم تسجيل الدخول أولًا' });
+    }
+    try {
+        const request = new sql.Request();
+        request.input('uid', sql.Int, uid);
+        const result = await request.query(`
+            UPDATE tbl_users SET IsActive = 0 WHERE UserId = @uid
+        `);
+        if (result.rowsAffected[0] === 0) {
+            return res.status(404).json({ success: false, message: 'المستخدم غير موجود' });
+        }
+        await auditUserAction('Delete', uid, null, { _editor: 'self', selfDeactivated: true });
+        res.status(200).json({ success: true, message: 'تم تعطيل حسابك — تواصل مع الإدارة إن أردت إعادة تفعيله' });
+    } catch (err) {
+        console.error('deleteMyAccount error:', err);
+        res.status(500).json({ success: false, message: 'خطأ في حذف الحساب', error: err.message });
+    }
+};
+
 module.exports = {
     loginUser,
     getUserPermissions,
     changePassword,
     resetPassword,
+    deleteMyAccount,
     updateFcmToken,
     sendNotificationToUser,
     sendNotificationToAll,

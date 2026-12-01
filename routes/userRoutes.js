@@ -17,6 +17,7 @@ router.get('/leads-assignees', userController.getLeadsAssignees);
 
 // 🔐 تغيير كلمة المرور
 router.post('/change-password', userController.changePassword);
+router.post('/me/delete-account', userController.deleteMyAccount); // حذف حسابي
 // ✅ تحديث FCM Token
 router.post('/update-fcm-token', userController.updateFcmToken);
 // ✅ إرسال إشعار لمستخدم معين

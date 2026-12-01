@@ -1,6 +1,25 @@
 const { sql } = require('../config/db');
 const admin = require('firebase-admin');
 
+// 🧹 تنظيف انتهازي: حذف الإشعارات المقروءة أو المحذوفة الأقدم من ١٨٠ يومًا
+// يعمل مرة واحدة يوميًا كحد أقصى، دون انتظار (لا يعطّل إنشاء الإشعار)
+let lastNotificationCleanup = 0;
+const cleanupOldNotifications = () => {
+    const now = Date.now();
+    if (now - lastNotificationCleanup < 24 * 60 * 60 * 1000) return;
+    lastNotificationCleanup = now;
+    (async () => {
+        try {
+            const r = new sql.Request();
+            await r.query(`
+                DELETE FROM tbl_Notifications
+                WHERE (IsRead = 1 OR IsDeleted = 1)
+                  AND CreatedAt < DATEADD(DAY, -180, GETDATE())
+            `);
+        } catch (e) { console.error('notification cleanup failed:', e.message); }
+    })();
+};
+
 // ✅ توقيت مصر
 const EGYPT_TIME = "GETUTCDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Egypt Standard Time'";
 
@@ -8,6 +27,7 @@ const EGYPT_TIME = "GETUTCDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Egypt Standard
 // 🔔 دالة إنشاء إشعار + إرسال Push Notification
 // ═══════════════════════════════════════════════════════════════════════════
 const createAndPushNotification = async (userId, title, message, type, relatedTo = null, relatedId = null) => {
+    cleanupOldNotifications();
     try {
         const request = new sql.Request();
         request.input('uid', sql.Int, userId);
