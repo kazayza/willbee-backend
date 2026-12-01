@@ -1,0 +1,166 @@
+diff --git a/controllers/childController.js b/controllers/childController.js
+index 008cd91..b2c0ec6 100644
+--- a/controllers/childController.js
++++ b/controllers/childController.js
+@@ -627,17 +627,22 @@ const getDuplicateChildren = async (req, res) => {
+             if (!map.has(key)) map.set(key, []);
+             map.get(key).push(row);
+         };
++        // التجميع داخل الفرع الواحد فقط: وجود الطفل نفسه في فرعين
++        // ليس تكرارًا بل انتقال بين الفروع، فلا يُعرض هنا.
+         for (const r of rows) {
++            const branchKey = r.Branch != null ? String(r.Branch) : 'none';
+             const nid = r.NationalID != null
+                 ? String(r.NationalID).replace(/\.0+$/, '').replace(/\D/g, '')
+                 : '';
+-            if (nid && nid !== '0') push(byId, nid, r);
++            if (nid && nid !== '0') push(byId, branchKey + '|' + nid, r);
+             const nn = normalizeArabicName(r.FullNameArabic);
+-            if (nn) push(byName, nn, r);
++            if (nn) push(byName, branchKey + '|' + nn, r);
+         }
+         const groups = [];
+         for (const [key, children] of byId) {
+-            if (children.length > 1) groups.push({ type: 'nationalId', key, children });
++            if (children.length > 1) {
++                groups.push({ type: 'nationalId', key: key.split('|')[1], children });
++            }
+         }
+         for (const [, children] of byName) {
+             if (children.length > 1) {
+@@ -655,6 +660,113 @@ const getDuplicateChildren = async (req, res) => {
+     }
+ };
+ 
++// ═══════════ تحويل طفل إلى فرع آخر ═══════════
++// عملية واحدة ذرية: إغلاق كل تسجيلات الفصول المفتوحة (كل الأنشطة) +
++// تغيير فرع الطفل + تسكين اختياري في فصل بالفرع الجديد (نشاط دراسة)
++// + سطر في سجل المراجعة. المستندات المالية لا تُمس: كل مستند يحمل فرعه.
++const transferChildBranch = async (req, res) => {
++    const { id } = req.params;
++    const { newBranchId, newClassId, userName } = req.body || {};
++    if (!newBranchId) {
++        return res.status(400).json({ success: false, message: 'يجب اختيار الفرع الجديد' });
++    }
++    const transaction = new sql.Transaction();
++    try {
++        await transaction.begin();
++        const request = new sql.Request(transaction);
++        request.input('childId', sql.Int, parseInt(id, 10));
++        request.input('newBranch', sql.SmallInt, newBranchId);
++        request.input('user', sql.VarChar, userName || 'system');
++
++        const childRes = await request.query(
++            'SELECT ID_Child, FullNameArabic, Branch FROM tbl_Child WHERE ID_Child = @childId');
++        const child = childRes.recordset[0];
++        if (!child) {
++            await transaction.rollback();
++            return res.status(404).json({ success: false, message: 'الطفل غير موجود' });
++        }
++        if (child.Branch === newBranchId) {
++            await transaction.rollback();
++            return res.status(400).json({ success: false, message: 'الطفل مسجل في هذا الفرع بالفعل' });
++        }
++
++        // الفصل الجديد (اختياري): يجب أن يتبع الفرع الجديد وأن توجد به أماكن لنشاط الدراسة
++        if (newClassId) {
++            request.input('classId', sql.Int, newClassId);
++            const cls = await request.query(
++                'SELECT Class_ID, BranchID FROM tbl_Classroom WHERE Class_ID = @classId');
++            if (!cls.recordset[0]) {
++                await transaction.rollback();
++                return res.status(400).json({ success: false, message: 'الفصل المختار غير موجود' });
++            }
++            if (cls.recordset[0].BranchID !== newBranchId) {
++                await transaction.rollback();
++                return res.status(400).json({ success: false, message: 'الفصل المختار لا يتبع الفرع الجديد' });
++            }
++            const cap = await request.query(`
++                SELECT (C.Capacity - (SELECT COUNT(*) FROM tbl_ChildClassHistory
++                        WHERE Class_ID = @classId AND LeaveDate IS NULL AND ActivityKind = N'دراسة')) AS Remaining
++                FROM tbl_Classroom C WHERE C.Class_ID = @classId`);
++            if (!cap.recordset[0] || cap.recordset[0].Remaining <= 0) {
++                await transaction.rollback();
++                return res.status(400).json({ success: false, message: 'هذا الفصل ممتلئ بالكامل' });
++            }
++        }
++
++        // ١) إغلاق كل التسجيلات المفتوحة في الفرع القديم
++        const closed = await request.query(`
++            UPDATE tbl_ChildClassHistory
++            SET LeaveDate = SYSDATETIMEOFFSET() AT TIME ZONE 'Egypt Standard Time',
++                useredit = @user,
++                editTime = SYSDATETIMEOFFSET() AT TIME ZONE 'Egypt Standard Time'
++            WHERE Child_ID = @childId AND LeaveDate IS NULL`);
++        const closedCount = closed.rowsAffected && closed.rowsAffected[0] ? closed.rowsAffected[0] : 0;
++
++        // ٢) تغيير فرع الطفل
++        await request.query(`
++            UPDATE tbl_Child
++            SET Branch = @newBranch, useredit = @user,
++                editTime = SYSDATETIMEOFFSET() AT TIME ZONE 'Egypt Standard Time'
++            WHERE ID_Child = @childId`);
++
++        // ٣) التسكين في الفصل الجديد (نشاط دراسة)
++        if (newClassId) {
++            await request.query(`
++                INSERT INTO tbl_ChildClassHistory (Child_ID, Class_ID, JoinDate, Notes, ActivityKind, userAdd, Addtime)
++                VALUES (@childId, @classId, SYSDATETIMEOFFSET() AT TIME ZONE 'Egypt Standard Time',
++                        N'تحويل بين الفروع', N'دراسة', @user, SYSDATETIMEOFFSET() AT TIME ZONE 'Egypt Standard Time')`);
++        }
++
++        await transaction.commit();
++
++        // سجل المراجعة (خطؤه لا يُفشل التحويل أبدًا)
++        try {
++            const auditReq = new sql.Request();
++            auditReq.input('rec', sql.Int, parseInt(id, 10));
++            auditReq.input('old', sql.NVarChar, JSON.stringify({ Branch: child.Branch }));
++            auditReq.input('new', sql.NVarChar, JSON.stringify({
++                _editor: userName || null, _transfer: true,
++                FromBranch: child.Branch, ToBranch: newBranchId,
++                NewClassID: newClassId || null, ClosedEnrollments: closedCount,
++            }));
++            await auditReq.query(`
++                INSERT INTO tbl_AuditLog (UserID, ActionType, TableName, RecordID, OldValues, NewValues, Timestamp)
++                VALUES (NULL, 'Update', 'tbl_Child', @rec, @old, @new,
++                        GETUTCDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Egypt Standard Time')`);
++        } catch (e) { console.error('audit log failed (child transfer):', e.message); }
++
++        res.status(200).json({
++            success: true,
++            message: 'تم تحويل الطفل إلى الفرع الجديد بنجاح',
++            closedCount,
++        });
++    } catch (err) {
++        try { await transaction.rollback(); } catch (_) {}
++        console.error('transferChildBranch Error:', err);
++        res.status(500).json({ success: false, message: 'فشل تحويل الطفل', error: err.message });
++    }
++};
++
+ module.exports = {
+     getAllChildren,
+     getChildById,
+@@ -663,6 +775,7 @@ module.exports = {
+     deleteChild,
+     getChildrenNeedingReview,
+     getDuplicateChildren,
++    transferChildBranch,
+     getTodayBirthdays,
+     getUpcomingBirthdays,
+     sendBirthdayReminders
+diff --git a/routes/childRoutes.js b/routes/childRoutes.js
+index b6abee8..0c8f487 100644
+--- a/routes/childRoutes.js
++++ b/routes/childRoutes.js
+@@ -5,7 +5,8 @@ const childController = require('../controllers/childController');
+ // الرابط: /api/children/
+ router.get('/', childController.getAllChildren);
+ router.get('/needs-review', childController.getChildrenNeedingReview); // 🚨 أطفال محتاجين مراجعة
+-router.get('/duplicates', childController.getDuplicateChildren); // 👥 الأسماء المكررة
++router.get('/duplicates', childController.getDuplicateChildren);
++router.post('/:id/transfer', childController.transferChildBranch); // 👥 الأسماء المكررة
+ router.get('/birthdays/today', childController.getTodayBirthdays);
+ router.get('/birthdays/upcoming', childController.getUpcomingBirthdays);
+ router.post('/birthdays/send-reminders', childController.sendBirthdayReminders);
