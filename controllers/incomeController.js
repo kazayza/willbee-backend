@@ -351,11 +351,10 @@ await notifyAdminsAndAccountants(
     'income',
     newIncomeID
 );
-        res.status(201).json({ 
+        res.status(201).json({
             success: true,
-            message: 'تم تحصيل المبلغ بنجاح ✅', 
-            id: newIncomeID,
-            freeApplied
+            message: 'تم تحصيل المبلغ بنجاح ✅',
+            id: newIncomeID
         });
 
     } catch (err) {

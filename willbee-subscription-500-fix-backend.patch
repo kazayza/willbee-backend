@@ -1,0 +1,17 @@
+--- a/controllers/incomeController.js
++++ b/controllers/incomeController.js
+@@ -351,11 +351,10 @@
+     'income',
+     newIncomeID
+ );
+-        res.status(201).json({ 
++        res.status(201).json({
+             success: true,
+-            message: 'تم تحصيل المبلغ بنجاح ✅', 
+-            id: newIncomeID,
+-            freeApplied
++            message: 'تم تحصيل المبلغ بنجاح ✅',
++            id: newIncomeID
+         });
+ 
+     } catch (err) {
