@@ -89,13 +89,15 @@ const getChildrenNeedingReview = async (req, res) => {
                 CASE WHEN c.Age IS NULL OR c.Age <= 0 THEN 1 ELSE 0 END AS MissingAge,
                 CASE WHEN c.Age > 100 THEN 1 ELSE 0 END AS InvalidAge,
                 CASE WHEN c.NationalID IS NULL OR c.NationalID = 0 THEN 1 ELSE 0 END AS MissingNationalID,
-                CASE WHEN c.birthDate IS NULL THEN 1 ELSE 0 END AS MissingBirthDate
+                CASE WHEN c.birthDate IS NULL THEN 1 ELSE 0 END AS MissingBirthDate,
+                CASE WHEN v.Class_ID IS NULL THEN 1 ELSE 0 END AS MissingClass
             FROM tbl_Child c
             LEFT JOIN tbl_Branch b ON c.Branch = b.IDbranch
             LEFT JOIN vw_ChildrenCurrentClass v ON c.ID_Child = v.ID_Child
             WHERE (c.Age IS NULL OR c.Age <= 0 OR c.Age > 100)
                OR (c.NationalID IS NULL OR c.NationalID = 0)
                OR c.birthDate IS NULL
+               OR v.Class_ID IS NULL
             ORDER BY 
                 (CASE WHEN c.birthDate IS NULL THEN 1 ELSE 0 END) DESC,
                 (CASE WHEN c.Age IS NULL OR c.Age <= 0 OR c.Age > 100 THEN 1 ELSE 0 END) DESC,
@@ -111,6 +113,7 @@ const getChildrenNeedingReview = async (req, res) => {
             if (row.InvalidAge) issues.push('العمر غير صحيح');
             if (row.MissingNationalID) issues.push('بدون رقم قومي');
             if (row.MissingBirthDate) issues.push('بدون تاريخ ميلاد');
+            if (row.MissingClass) issues.push('بدون فصل');
             return {
                 ...row,
                 issueCount: issues.length,
